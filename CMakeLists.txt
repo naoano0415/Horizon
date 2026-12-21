@@ -72,6 +72,7 @@ add_library(Horizon SHARED
 
 target_include_directories(Horizon PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/../EducationDLL/include
 )
 
 target_link_libraries(Horizon PRIVATE
@@ -84,6 +85,7 @@ target_link_libraries(Horizon PRIVATE
     gdi32
     windowscodecs
     ole32
+    shell32
 )
 
 target_compile_definitions(Horizon PRIVATE
