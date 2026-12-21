@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -36,18 +37,50 @@ enum class BackendType {
 using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
 using Present1Fn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain1*, UINT, UINT, const DXGI_PRESENT_PARAMETERS*);
 using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
+using ResizeBuffers1Fn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 using ExecuteCommandListsFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+using CreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+    const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+using CreateSwapChainForCoreWindowFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory2*, IUnknown*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
+    IDXGIOutput*, IDXGISwapChain1**);
+using CreateSwapChainForCompositionFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory2*, IUnknown*, const DXGI_SWAP_CHAIN_DESC1*,
+    IDXGIOutput*, IDXGISwapChain1**);
 
 PresentFn g_origPresent = nullptr;
 Present1Fn g_origPresent1 = nullptr;
 ResizeBuffersFn g_origResizeBuffers = nullptr;
+ResizeBuffers1Fn g_origResizeBuffers1 = nullptr;
 ExecuteCommandListsFn g_origExecuteCommandLists = nullptr;
+CreateSwapChainForHwndFn g_origCreateSwapChainForHwnd = nullptr;
+CreateSwapChainForCoreWindowFn g_origCreateSwapChainForCoreWindow = nullptr;
+CreateSwapChainForCompositionFn g_origCreateSwapChainForComposition = nullptr;
 
 std::mutex g_renderMutex;
 BackendType g_backend = BackendType::None;
 IDXGISwapChain* g_activeSwapChain = nullptr;
+ULONGLONG g_lastActivePresentMs = 0;
 bool g_imguiCreated = false;
 std::atomic<bool> g_shuttingDown{false};
+
+// Re-entrancy and internal DX12 call guards
+thread_local int g_presentDepth = 0;
+thread_local int g_resizeDepth = 0;
+thread_local int g_internalDx12Depth = 0;
+
+struct ScopedInternalDx12 {
+    ScopedInternalDx12() { ++g_internalDx12Depth; }
+    ~ScopedInternalDx12() { --g_internalDx12Depth; }
+};
+
+// Command queue capture state (supports both CreateSwapChain* exact capture and ExecuteCommandLists fallback)
+std::mutex g_queueCaptureMutex;
+std::atomic<bool> g_captureQueuesActive{true};
+std::unordered_map<IDXGISwapChain*, ComPtr<ID3D12CommandQueue>> g_swapChainQueueMap;
+std::unordered_map<ID3D12Device*, ID3D12CommandQueue*> g_deviceLatestDirectQueue;
 
 // Frame timing
 LARGE_INTEGER g_qpcFreq{};
@@ -71,7 +104,6 @@ struct Dx12FrameContext {
 };
 
 constexpr UINT kMaxDx12Srvs = 512;
-std::atomic<ID3D12CommandQueue*> g_capturedCommandQueue{nullptr};
 ComPtr<ID3D12Device> g_d3d12Device;
 ComPtr<ID3D12CommandQueue> g_d3d12Queue;
 ComPtr<ID3D12DescriptorHeap> g_d3d12SrvHeap;
@@ -83,12 +115,31 @@ ComPtr<ID3D12Fence> g_d3d12Fence;
 HANDLE g_d3d12FenceEvent = nullptr;
 UINT64 g_d3d12FenceValue = 0;
 std::vector<Dx12FrameContext> g_dx12Frames;
+std::vector<UINT64> g_dx12ImGuiFrameFences;
+size_t g_dx12ImGuiFrameCursor = 0;
 std::vector<ComPtr<ID3D12Resource>> g_dx12DynamicTextures;
 UINT g_dx12NextSrvSlot = 1; // Slot 0 reserved for ImGui font atlas
 bool g_dx12TargetsValid = false;
+bool g_dx12ImGuiInitialized = false;
 DXGI_FORMAT g_dx12Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+DXGI_FORMAT g_dx12ImGuiFormat = DXGI_FORMAT_UNKNOWN;
+UINT g_dx12ImGuiBufferCount = 0;
+bool g_loggedWaitingForQueue = false;
 
-thread_local int g_presentDepth = 0;
+DXGI_FORMAT NormalizeRenderTargetFormat(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+            return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+            return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+            return DXGI_FORMAT_R10G10B10A2_UNORM;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+            return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        default:
+            return fmt;
+    }
+}
 
 float UpdateDeltaAndFps() {
     if (g_qpcFreq.QuadPart == 0) {
@@ -120,6 +171,49 @@ void EnsureImGuiContext() {
     g_imguiCreated = true;
 }
 
+void RecordSwapChainQueue(IDXGISwapChain* swapChain, IUnknown* pDeviceOrQueue) {
+    if (!swapChain || !pDeviceOrQueue || g_shuttingDown.load()) return;
+
+    ComPtr<ID3D12CommandQueue> queue;
+    if (SUCCEEDED(pDeviceOrQueue->QueryInterface(IID_PPV_ARGS(&queue))) && queue) {
+        std::lock_guard<std::mutex> lock(g_queueCaptureMutex);
+        g_swapChainQueueMap[swapChain] = queue;
+        Logger::Info("Captured DX12 SwapChain (%p) -> CommandQueue (%p) via CreateSwapChain",
+                     swapChain, queue.Get());
+    }
+}
+
+ComPtr<ID3D12CommandQueue> ResolveDx12QueueForSwapChain(IDXGISwapChain* swapChain, ID3D12Device* device) {
+    std::lock_guard<std::mutex> lock(g_queueCaptureMutex);
+
+    // 1. Exact queue recorded at CreateSwapChain* time
+    auto scIt = g_swapChainQueueMap.find(swapChain);
+    if (scIt != g_swapChainQueueMap.end() && scIt->second) {
+        ComPtr<ID3D12Device> qDev;
+        if (SUCCEEDED(scIt->second->GetDevice(IID_PPV_ARGS(&qDev))) && qDev.Get() == device) {
+            return scIt->second;
+        }
+    }
+
+    // 2. Fallback: latest DIRECT command queue observed for this exact ID3D12Device in ExecuteCommandLists
+    auto devIt = g_deviceLatestDirectQueue.find(device);
+    if (devIt != g_deviceLatestDirectQueue.end() && devIt->second) {
+        ComPtr<ID3D12CommandQueue> q = devIt->second;
+        ComPtr<ID3D12Device> qDev;
+        if (SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&qDev))) && qDev.Get() == device) {
+            return q;
+        }
+    }
+
+    return nullptr;
+}
+
+void ClearCapturedQueues() {
+    std::lock_guard<std::mutex> lock(g_queueCaptureMutex);
+    g_swapChainQueueMap.clear();
+    g_deviceLatestDirectQueue.clear();
+}
+
 // ---------- DX11 ----------
 
 bool CreateDx11RenderTarget(IDXGISwapChain* swapChain) {
@@ -135,7 +229,17 @@ bool CreateDx11RenderTarget(IDXGISwapChain* swapChain) {
     g_width = desc.Width;
     g_height = desc.Height;
 
-    hr = g_d3d11Device->CreateRenderTargetView(backBuffer.Get(), nullptr, &g_d3d11Rtv);
+    DXGI_FORMAT rtvFmt = NormalizeRenderTargetFormat(desc.Format);
+    D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+    rtvDesc.Format = rtvFmt;
+    rtvDesc.ViewDimension = (desc.SampleDesc.Count > 1)
+        ? D3D11_RTV_DIMENSION_TEXTURE2DMS
+        : D3D11_RTV_DIMENSION_TEXTURE2D;
+
+    hr = g_d3d11Device->CreateRenderTargetView(
+        backBuffer.Get(),
+        (rtvFmt != desc.Format) ? &rtvDesc : nullptr,
+        &g_d3d11Rtv);
     if (FAILED(hr)) {
         Logger::Error("DX11 CreateRenderTargetView failed: 0x%08X", static_cast<unsigned>(hr));
         return false;
@@ -143,21 +247,45 @@ bool CreateDx11RenderTarget(IDXGISwapChain* swapChain) {
     return true;
 }
 
+void CleanupDx11Resources() {
+    ItemIcons::Clear();
+    if (g_imguiCreated && g_backend == BackendType::DX11) {
+        ImGui_ImplDX11_Shutdown();
+    }
+    g_dx11DynamicSrvs.clear();
+    g_d3d11Rtv.Reset();
+    g_d3d11Context.Reset();
+    g_d3d11Device.Reset();
+}
+
 bool InitDx11(IDXGISwapChain* swapChain, ComPtr<ID3D11Device> device) {
     g_d3d11Device = std::move(device);
     g_d3d11Device->GetImmediateContext(&g_d3d11Context);
-    if (!g_d3d11Context) return false;
+    if (!g_d3d11Context) {
+        g_d3d11Device.Reset();
+        return false;
+    }
 
-    if (!CreateDx11RenderTarget(swapChain)) return false;
+    if (!CreateDx11RenderTarget(swapChain)) {
+        g_d3d11Context.Reset();
+        g_d3d11Device.Reset();
+        return false;
+    }
 
     EnsureImGuiContext();
     if (!ImGui_ImplDX11_Init(g_d3d11Device.Get(), g_d3d11Context.Get())) {
         Logger::Error("ImGui_ImplDX11_Init failed");
+        g_d3d11Rtv.Reset();
+        g_d3d11Context.Reset();
+        g_d3d11Device.Reset();
         return false;
     }
 
     g_backend = BackendType::DX11;
     g_activeSwapChain = swapChain;
+    g_lastActivePresentMs = GetTickCount64();
+    g_captureQueuesActive.store(false, std::memory_order_relaxed);
+    ClearCapturedQueues();
     Logger::Info("Initialized DX11 ImGui backend (%ux%u)", g_width, g_height);
     return true;
 }
@@ -192,14 +320,27 @@ void RenderDx11(IDXGISwapChain* swapChain, float dt) {
 
 // ---------- DX12 ----------
 
+bool WaitForDx12Fence(UINT64 target, DWORD timeoutMs) {
+    if (!g_d3d12Fence || !g_d3d12FenceEvent || target == 0) return true;
+    UINT64 completed = g_d3d12Fence->GetCompletedValue();
+    if (completed == UINT64_MAX) {
+        return false; // Device removed
+    }
+    if (completed < target) {
+        if (FAILED(g_d3d12Fence->SetEventOnCompletion(target, g_d3d12FenceEvent))) {
+            return false;
+        }
+        DWORD res = WaitForSingleObject(g_d3d12FenceEvent, timeoutMs);
+        return res == WAIT_OBJECT_0;
+    }
+    return true;
+}
+
 void WaitForDx12GpuIdle() {
     if (!g_d3d12Queue || !g_d3d12Fence || !g_d3d12FenceEvent) return;
     UINT64 target = ++g_d3d12FenceValue;
     if (SUCCEEDED(g_d3d12Queue->Signal(g_d3d12Fence.Get(), target))) {
-        if (g_d3d12Fence->GetCompletedValue() < target) {
-            g_d3d12Fence->SetEventOnCompletion(target, g_d3d12FenceEvent);
-            WaitForSingleObject(g_d3d12FenceEvent, 2000);
-        }
+        WaitForDx12Fence(target, 2000);
     }
 }
 
@@ -207,27 +348,57 @@ void ReleaseDx12Targets() {
     WaitForDx12GpuIdle();
     for (auto& ctx : g_dx12Frames) {
         ctx.renderTarget.Reset();
+        ctx.fenceValue = 0;
+    }
+    for (auto& fv : g_dx12ImGuiFrameFences) {
+        fv = 0;
     }
     g_dx12TargetsValid = false;
 }
 
-bool CreateDx12Targets(IDXGISwapChain3* swapChain3) {
+bool GetSwapChainBufferCount(IDXGISwapChain3* swapChain3, UINT& outCount) {
+    outCount = 0;
+
+    // UWP CoreWindow / Composition swap chains reject IDXGISwapChain::GetDesc; always try GetDesc1 first.
+    DXGI_SWAP_CHAIN_DESC1 desc1{};
+    HRESULT hr1 = swapChain3->GetDesc1(&desc1);
+    if (SUCCEEDED(hr1) && desc1.BufferCount > 0) {
+        outCount = desc1.BufferCount;
+        return true;
+    }
+
     DXGI_SWAP_CHAIN_DESC desc{};
-    if (FAILED(swapChain3->GetDesc(&desc)) || desc.BufferCount == 0) {
+    HRESULT hr = swapChain3->GetDesc(&desc);
+    if (SUCCEEDED(hr) && desc.BufferCount > 0) {
+        outCount = desc.BufferCount;
+        return true;
+    }
+
+    Logger::Error("DX12 GetDesc1 (0x%08X) and GetDesc (0x%08X) failed",
+                  static_cast<unsigned>(hr1), static_cast<unsigned>(hr));
+    return false;
+}
+
+bool CreateDx12Targets(IDXGISwapChain3* swapChain3) {
+    UINT count = 0;
+    if (!GetSwapChainBufferCount(swapChain3, count)) {
         return false;
     }
 
-    UINT count = desc.BufferCount;
-    if (g_dx12Frames.size() != count) {
+    if (g_dx12Frames.size() != count || !g_d3d12RtvHeap) {
         g_dx12Frames.clear();
         g_dx12Frames.resize(count);
+        g_dx12ImGuiFrameFences.assign(count, 0);
+        g_dx12ImGuiFrameCursor = 0;
+        g_d3d12RtvHeap.Reset();
 
         D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
         rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         rtvHeapDesc.NumDescriptors = count;
         rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-        if (FAILED(g_d3d12Device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&g_d3d12RtvHeap)))) {
-            Logger::Error("DX12 CreateDescriptorHeap(RTV) failed");
+        HRESULT hr = g_d3d12Device->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(&g_d3d12RtvHeap));
+        if (FAILED(hr)) {
+            Logger::Error("DX12 CreateDescriptorHeap(RTV) failed: 0x%08X", static_cast<unsigned>(hr));
             return false;
         }
 
@@ -235,9 +406,10 @@ bool CreateDx12Targets(IDXGISwapChain3* swapChain3) {
         D3D12_CPU_DESCRIPTOR_HANDLE rtvStart = g_d3d12RtvHeap->GetCPUDescriptorHandleForHeapStart();
 
         for (UINT i = 0; i < count; ++i) {
-            if (FAILED(g_d3d12Device->CreateCommandAllocator(
-                    D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_dx12Frames[i].allocator)))) {
-                Logger::Error("DX12 CreateCommandAllocator failed");
+            hr = g_d3d12Device->CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_dx12Frames[i].allocator));
+            if (FAILED(hr)) {
+                Logger::Error("DX12 CreateCommandAllocator(%u) failed: 0x%08X", i, static_cast<unsigned>(hr));
                 return false;
             }
             g_dx12Frames[i].rtvHandle.ptr = rtvStart.ptr + static_cast<SIZE_T>(i) * rtvInc;
@@ -246,17 +418,28 @@ bool CreateDx12Targets(IDXGISwapChain3* swapChain3) {
 
     for (UINT i = 0; i < count; ++i) {
         ComPtr<ID3D12Resource> backBuffer;
-        if (FAILED(swapChain3->GetBuffer(i, IID_PPV_ARGS(&backBuffer))) || !backBuffer) {
-            Logger::Error("DX12 GetBuffer(%u) failed", i);
+        HRESULT hr = swapChain3->GetBuffer(i, IID_PPV_ARGS(&backBuffer));
+        if (FAILED(hr) || !backBuffer) {
+            Logger::Error("DX12 GetBuffer(%u) failed: 0x%08X", i, static_cast<unsigned>(hr));
+            ReleaseDx12Targets();
             return false;
         }
+
+        D3D12_RESOURCE_DESC rdesc = backBuffer->GetDesc();
+        DXGI_FORMAT rtvFmt = NormalizeRenderTargetFormat(rdesc.Format);
         if (i == 0) {
-            D3D12_RESOURCE_DESC rdesc = backBuffer->GetDesc();
             g_width = static_cast<uint32_t>(rdesc.Width);
             g_height = static_cast<uint32_t>(rdesc.Height);
-            g_dx12Format = rdesc.Format;
+            g_dx12Format = rtvFmt;
         }
-        g_d3d12Device->CreateRenderTargetView(backBuffer.Get(), nullptr, g_dx12Frames[i].rtvHandle);
+
+        D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+        rtvDesc.Format = rtvFmt;
+        rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        rtvDesc.Texture2D.MipSlice = 0;
+        rtvDesc.Texture2D.PlaneSlice = 0;
+
+        g_d3d12Device->CreateRenderTargetView(backBuffer.Get(), &rtvDesc, g_dx12Frames[i].rtvHandle);
         g_dx12Frames[i].renderTarget = std::move(backBuffer);
     }
 
@@ -264,43 +447,117 @@ bool CreateDx12Targets(IDXGISwapChain3* swapChain3) {
     return true;
 }
 
-bool InitDx12(IDXGISwapChain* swapChain, ComPtr<ID3D12Device> device) {
-    ID3D12CommandQueue* rawQueue = g_capturedCommandQueue.load();
-    if (!rawQueue) {
-        return false; // Wait until ExecuteCommandLists gives us the direct queue
+bool EnsureDx12ImGuiBackend() {
+    UINT count = static_cast<UINT>(g_dx12Frames.size());
+    if (count == 0 || !g_d3d12Device || !g_d3d12SrvHeap) return false;
+
+    if (g_dx12ImGuiInitialized &&
+        g_dx12ImGuiFormat == g_dx12Format &&
+        g_dx12ImGuiBufferCount == count) {
+        return true;
     }
 
-    ComPtr<ID3D12Device> queueDev;
-    if (FAILED(rawQueue->GetDevice(IID_PPV_ARGS(&queueDev))) || queueDev.Get() != device.Get()) {
+    ScopedInternalDx12 internalGuard;
+    if (g_dx12ImGuiInitialized) {
+        WaitForDx12GpuIdle();
+        ImGui_ImplDX12_Shutdown();
+        g_dx12ImGuiInitialized = false;
+    }
+
+    EnsureImGuiContext();
+    if (!ImGui_ImplDX12_Init(
+            g_d3d12Device.Get(),
+            static_cast<int>(count),
+            g_dx12Format,
+            g_d3d12SrvHeap.Get(),
+            g_d3d12SrvHeap->GetCPUDescriptorHandleForHeapStart(),
+            g_d3d12SrvHeap->GetGPUDescriptorHandleForHeapStart())) {
+        Logger::Error("ImGui_ImplDX12_Init failed (buffers=%u, fmt=%d)", count, static_cast<int>(g_dx12Format));
+        return false;
+    }
+
+    g_dx12ImGuiInitialized = true;
+    g_dx12ImGuiFormat = g_dx12Format;
+    g_dx12ImGuiBufferCount = count;
+    g_dx12ImGuiFrameCursor = 0;
+    return true;
+}
+
+void CleanupDx12Resources() {
+    ScopedInternalDx12 internalGuard;
+    ItemIcons::Clear();
+    ReleaseDx12Targets();
+
+    if (g_dx12ImGuiInitialized) {
+        ImGui_ImplDX12_Shutdown();
+        g_dx12ImGuiInitialized = false;
+    }
+    g_dx12ImGuiFormat = DXGI_FORMAT_UNKNOWN;
+    g_dx12ImGuiBufferCount = 0;
+    g_dx12ImGuiFrameFences.clear();
+    g_dx12ImGuiFrameCursor = 0;
+
+    g_dx12DynamicTextures.clear();
+    g_dx12NextSrvSlot = 1;
+    g_dx12Frames.clear();
+    g_d3d12UploadList.Reset();
+    g_d3d12UploadAlloc.Reset();
+    g_d3d12CmdList.Reset();
+    g_d3d12RtvHeap.Reset();
+    g_d3d12SrvHeap.Reset();
+    g_d3d12Fence.Reset();
+    if (g_d3d12FenceEvent) {
+        CloseHandle(g_d3d12FenceEvent);
+        g_d3d12FenceEvent = nullptr;
+    }
+    g_d3d12FenceValue = 0;
+    g_d3d12Queue.Reset();
+    g_d3d12Device.Reset();
+}
+
+bool InitDx12(IDXGISwapChain* swapChain, ComPtr<ID3D12Device> device) {
+    ComPtr<ID3D12CommandQueue> queue = ResolveDx12QueueForSwapChain(swapChain, device.Get());
+    if (!queue) {
+        if (!g_loggedWaitingForQueue) {
+            g_loggedWaitingForQueue = true;
+            Logger::Info("DX12 swap chain detected (%p, dev=%p); waiting for matching direct command queue...",
+                         swapChain, device.Get());
+        }
         return false;
     }
 
     ComPtr<IDXGISwapChain3> swapChain3;
-    if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3)))) {
-        Logger::Error("DX12 QueryInterface(IDXGISwapChain3) failed");
+    HRESULT hr = swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3));
+    if (FAILED(hr) || !swapChain3) {
+        Logger::Error("DX12 QueryInterface(IDXGISwapChain3) failed: 0x%08X", static_cast<unsigned>(hr));
         return false;
     }
 
     g_d3d12Device = std::move(device);
-    g_d3d12Queue = rawQueue;
+    g_d3d12Queue = std::move(queue);
 
     D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
     srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     srvHeapDesc.NumDescriptors = kMaxDx12Srvs;
     srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(g_d3d12Device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&g_d3d12SrvHeap)))) {
-        Logger::Error("DX12 CreateDescriptorHeap(SRV) failed");
+    hr = g_d3d12Device->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(&g_d3d12SrvHeap));
+    if (FAILED(hr)) {
+        Logger::Error("DX12 CreateDescriptorHeap(SRV) failed: 0x%08X", static_cast<unsigned>(hr));
+        CleanupDx12Resources();
         return false;
     }
 
     if (!CreateDx12Targets(swapChain3.Get())) {
+        CleanupDx12Resources();
         return false;
     }
 
-    if (FAILED(g_d3d12Device->CreateCommandList(
-            0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_dx12Frames[0].allocator.Get(),
-            nullptr, IID_PPV_ARGS(&g_d3d12CmdList)))) {
-        Logger::Error("DX12 CreateCommandList failed");
+    hr = g_d3d12Device->CreateCommandList(
+        0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_dx12Frames[0].allocator.Get(),
+        nullptr, IID_PPV_ARGS(&g_d3d12CmdList));
+    if (FAILED(hr)) {
+        Logger::Error("DX12 CreateCommandList failed: 0x%08X", static_cast<unsigned>(hr));
+        CleanupDx12Resources();
         return false;
     }
     g_d3d12CmdList->Close();
@@ -314,38 +571,65 @@ bool InitDx12(IDXGISwapChain* swapChain, ComPtr<ID3D12Device> device) {
         }
     }
 
-    if (FAILED(g_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_d3d12Fence)))) {
-        Logger::Error("DX12 CreateFence failed");
+    hr = g_d3d12Device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_d3d12Fence));
+    if (FAILED(hr)) {
+        Logger::Error("DX12 CreateFence failed: 0x%08X", static_cast<unsigned>(hr));
+        CleanupDx12Resources();
         return false;
     }
     g_d3d12FenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_d3d12FenceEvent) {
+        Logger::Error("DX12 CreateEventW failed");
+        CleanupDx12Resources();
+        return false;
+    }
 
-    EnsureImGuiContext();
-    if (!ImGui_ImplDX12_Init(
-            g_d3d12Device.Get(),
-            static_cast<int>(g_dx12Frames.size()),
-            g_dx12Format,
-            g_d3d12SrvHeap.Get(),
-            g_d3d12SrvHeap->GetCPUDescriptorHandleForHeapStart(),
-            g_d3d12SrvHeap->GetGPUDescriptorHandleForHeapStart())) {
-        Logger::Error("ImGui_ImplDX12_Init failed");
+    if (!EnsureDx12ImGuiBackend()) {
+        CleanupDx12Resources();
         return false;
     }
 
     g_backend = BackendType::DX12;
     g_activeSwapChain = swapChain;
-    Logger::Info("Initialized DX12 ImGui backend (%ux%u, buffers=%zu, fmt=%d)",
-                 g_width, g_height, g_dx12Frames.size(), static_cast<int>(g_dx12Format));
+    g_lastActivePresentMs = GetTickCount64();
+    g_loggedWaitingForQueue = false;
+    g_captureQueuesActive.store(false, std::memory_order_relaxed);
+    ClearCapturedQueues();
+    Logger::Info("Initialized DX12 ImGui backend (%ux%u, buffers=%zu, fmt=%d, queue=%p)",
+                 g_width, g_height, g_dx12Frames.size(), static_cast<int>(g_dx12Format), g_d3d12Queue.Get());
     return true;
 }
 
+void ResetBackendForReinit() {
+    if (g_backend == BackendType::DX12) {
+        CleanupDx12Resources();
+    } else if (g_backend == BackendType::DX11) {
+        CleanupDx11Resources();
+    }
+    g_backend = BackendType::None;
+    g_activeSwapChain = nullptr;
+    g_width = 0;
+    g_height = 0;
+    g_loggedWaitingForQueue = false;
+    g_captureQueuesActive.store(true, std::memory_order_relaxed);
+}
+
 void RenderDx12(IDXGISwapChain* swapChain, float dt) {
+    if (!g_d3d12Device || !g_d3d12Queue) return;
+
+    if (g_d3d12Device->GetDeviceRemovedReason() != S_OK) {
+        Logger::Error("DX12 device removed (0x%08X); resetting backend for re-init",
+                      static_cast<unsigned>(g_d3d12Device->GetDeviceRemovedReason()));
+        ResetBackendForReinit();
+        return;
+    }
+
     ComPtr<IDXGISwapChain3> swapChain3;
-    if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3)))) return;
+    if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))) || !swapChain3) return;
 
     if (!g_dx12TargetsValid) {
         if (!CreateDx12Targets(swapChain3.Get())) return;
-        ImGui_ImplDX12_CreateDeviceObjects();
+        if (!EnsureDx12ImGuiBackend()) return;
     }
     if (g_width == 0 || g_height == 0 || g_dx12Frames.empty()) return;
 
@@ -353,12 +637,12 @@ void RenderDx12(IDXGISwapChain* swapChain, float dt) {
     if (idx >= g_dx12Frames.size()) return;
 
     Dx12FrameContext& ctx = g_dx12Frames[idx];
-    if (!ctx.renderTarget) return;
+    if (!ctx.renderTarget || !ctx.allocator) return;
 
-    // Wait if this frame's allocator is still in flight on the GPU
-    if (g_d3d12Fence && ctx.fenceValue != 0 && g_d3d12Fence->GetCompletedValue() < ctx.fenceValue) {
-        g_d3d12Fence->SetEventOnCompletion(ctx.fenceValue, g_d3d12FenceEvent);
-        WaitForSingleObject(g_d3d12FenceEvent, 1000);
+    // Wait for BOTH this backbuffer's allocator and the ImGui vertex/index ring slot
+    if (!WaitForDx12Fence(ctx.fenceValue, 1000)) return;
+    if (g_dx12ImGuiFrameCursor < g_dx12ImGuiFrameFences.size()) {
+        if (!WaitForDx12Fence(g_dx12ImGuiFrameFences[g_dx12ImGuiFrameCursor], 1000)) return;
     }
 
     ImGuiIO& io = ImGui::GetIO();
@@ -366,7 +650,12 @@ void RenderDx12(IDXGISwapChain* swapChain, float dt) {
     io.DeltaTime = dt;
     InputManager::OnNewFrame(g_width, g_height);
 
-    ImGui_ImplDX12_NewFrame();
+    {
+        // ImGui_ImplDX12_NewFrame lazily calls CreateFontsTexture() on a temp queue;
+        // guard so DetourExecuteCommandLists ignores it.
+        ScopedInternalDx12 internalGuard;
+        ImGui_ImplDX12_NewFrame();
+    }
     ImGui::NewFrame();
 
     FrameStats stats{};
@@ -377,6 +666,11 @@ void RenderDx12(IDXGISwapChain* swapChain, float dt) {
     Hud::UpdateAndRender(stats);
 
     ImGui::Render();
+
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (!drawData || drawData->CmdListsCount == 0) {
+        return;
+    }
 
     if (FAILED(ctx.allocator->Reset())) return;
     if (FAILED(g_d3d12CmdList->Reset(ctx.allocator.Get(), nullptr))) return;
@@ -393,7 +687,7 @@ void RenderDx12(IDXGISwapChain* swapChain, float dt) {
     ID3D12DescriptorHeap* heaps[] = {g_d3d12SrvHeap.Get()};
     g_d3d12CmdList->SetDescriptorHeaps(1, heaps);
 
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), g_d3d12CmdList.Get());
+    ImGui_ImplDX12_RenderDrawData(drawData, g_d3d12CmdList.Get());
 
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
@@ -401,16 +695,28 @@ void RenderDx12(IDXGISwapChain* swapChain, float dt) {
 
     if (FAILED(g_d3d12CmdList->Close())) return;
 
-    ID3D12CommandList* cmdLists[] = {g_d3d12CmdList.Get()};
-    if (g_origExecuteCommandLists) {
-        g_origExecuteCommandLists(g_d3d12Queue.Get(), 1, cmdLists);
-    } else {
-        g_d3d12Queue->ExecuteCommandLists(1, cmdLists);
+    {
+        ScopedInternalDx12 internalGuard;
+        ID3D12CommandList* cmdLists[] = {g_d3d12CmdList.Get()};
+        if (g_origExecuteCommandLists) {
+            g_origExecuteCommandLists(g_d3d12Queue.Get(), 1, cmdLists);
+        } else {
+            g_d3d12Queue->ExecuteCommandLists(1, cmdLists);
+        }
     }
 
     if (g_d3d12Fence) {
-        ctx.fenceValue = ++g_d3d12FenceValue;
-        g_d3d12Queue->Signal(g_d3d12Fence.Get(), ctx.fenceValue);
+        UINT64 fv = ++g_d3d12FenceValue;
+        if (SUCCEEDED(g_d3d12Queue->Signal(g_d3d12Fence.Get(), fv))) {
+            ctx.fenceValue = fv;
+            if (g_dx12ImGuiFrameCursor < g_dx12ImGuiFrameFences.size()) {
+                g_dx12ImGuiFrameFences[g_dx12ImGuiFrameCursor] = fv;
+            }
+        }
+    }
+
+    if (!g_dx12ImGuiFrameFences.empty()) {
+        g_dx12ImGuiFrameCursor = (g_dx12ImGuiFrameCursor + 1) % g_dx12ImGuiFrameFences.size();
     }
 }
 
@@ -421,6 +727,19 @@ void OnPresentCommon(IDXGISwapChain* swapChain) {
 
     std::lock_guard<std::mutex> lock(g_renderMutex);
     float dt = UpdateDeltaAndFps();
+
+    // If the previously active swap chain has gone silent (e.g. game recreated swap chain),
+    // allow seamless re-initialization on the new swap chain.
+    if (g_backend != BackendType::None && swapChain != g_activeSwapChain) {
+        ULONGLONG now = GetTickCount64();
+        if (now - g_lastActivePresentMs > 1500) {
+            Logger::Info("Active swap chain changed (%p -> %p); re-initializing backend",
+                         g_activeSwapChain, swapChain);
+            ResetBackendForReinit();
+        } else {
+            return;
+        }
+    }
 
     if (g_backend == BackendType::None) {
         ComPtr<ID3D12Device> dev12;
@@ -444,6 +763,8 @@ void OnPresentCommon(IDXGISwapChain* swapChain) {
         return;
     }
 
+    g_lastActivePresentMs = GetTickCount64();
+
     if (g_backend == BackendType::DX12) {
         RenderDx12(swapChain, dt);
     } else if (g_backend == BackendType::DX11) {
@@ -451,8 +772,20 @@ void OnPresentCommon(IDXGISwapChain* swapChain) {
     }
 }
 
+void OnBeforeResizeBuffers(IDXGISwapChain* pSwapChain) {
+    std::lock_guard<std::mutex> lock(g_renderMutex);
+    if (pSwapChain != g_activeSwapChain) return;
+
+    if (g_backend == BackendType::DX11) {
+        g_d3d11Rtv.Reset();
+    } else if (g_backend == BackendType::DX12) {
+        ReleaseDx12Targets();
+    }
+}
+
 HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags) {
-    if (++g_presentDepth == 1) {
+    bool isTest = (Flags & DXGI_PRESENT_TEST) != 0;
+    if (++g_presentDepth == 1 && !isTest) {
         OnPresentCommon(pSwapChain);
     }
     HRESULT hr = g_origPresent(pSwapChain, SyncInterval, Flags);
@@ -462,7 +795,8 @@ HRESULT STDMETHODCALLTYPE DetourPresent(IDXGISwapChain* pSwapChain, UINT SyncInt
 
 HRESULT STDMETHODCALLTYPE DetourPresent1(
     IDXGISwapChain1* pSwapChain, UINT SyncInterval, UINT PresentFlags, const DXGI_PRESENT_PARAMETERS* pParams) {
-    if (++g_presentDepth == 1) {
+    bool isTest = (PresentFlags & DXGI_PRESENT_TEST) != 0;
+    if (++g_presentDepth == 1 && !isTest) {
         OnPresentCommon(pSwapChain);
     }
     HRESULT hr = g_origPresent1(pSwapChain, SyncInterval, PresentFlags, pParams);
@@ -472,35 +806,82 @@ HRESULT STDMETHODCALLTYPE DetourPresent1(
 
 HRESULT STDMETHODCALLTYPE DetourResizeBuffers(
     IDXGISwapChain* pSwapChain, UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) {
-    {
-        std::lock_guard<std::mutex> lock(g_renderMutex);
-        if (pSwapChain == g_activeSwapChain) {
-            if (g_backend == BackendType::DX11) {
-                g_dx11DynamicSrvs.clear();
-        g_d3d11Rtv.Reset();
-            } else if (g_backend == BackendType::DX12) {
-                ReleaseDx12Targets();
-                InputManager::Shutdown();
-
-    if (g_imguiCreated) {
-                    ImGui_ImplDX12_InvalidateDeviceObjects();
-                }
-            }
-        }
+    if (++g_resizeDepth == 1) {
+        OnBeforeResizeBuffers(pSwapChain);
     }
-    return g_origResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+    HRESULT hr = g_origResizeBuffers(pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags);
+    --g_resizeDepth;
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DetourResizeBuffers1(
+    IDXGISwapChain3* pSwapChain, UINT BufferCount, UINT Width, UINT Height,
+    DXGI_FORMAT Format, UINT SwapChainFlags, const UINT* pCreationNodeMask, IUnknown* const* ppPresentQueue) {
+    if (++g_resizeDepth == 1) {
+        OnBeforeResizeBuffers(pSwapChain);
+    }
+    HRESULT hr = g_origResizeBuffers1(
+        pSwapChain, BufferCount, Width, Height, Format, SwapChainFlags, pCreationNodeMask, ppPresentQueue);
+    --g_resizeDepth;
+    return hr;
 }
 
 void STDMETHODCALLTYPE DetourExecuteCommandLists(
     ID3D12CommandQueue* pQueue, UINT NumCommandLists, ID3D12CommandList* const* ppCommandLists) {
-    if (!g_capturedCommandQueue.load() && pQueue) {
+    if (g_captureQueuesActive.load(std::memory_order_relaxed) &&
+        g_internalDx12Depth == 0 &&
+        pQueue &&
+        !g_shuttingDown.load()) {
         D3D12_COMMAND_QUEUE_DESC desc = pQueue->GetDesc();
         if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            g_capturedCommandQueue.store(pQueue);
-            Logger::Info("Captured DX12 direct command queue: %p", pQueue);
+            ComPtr<ID3D12Device> dev;
+            if (SUCCEEDED(pQueue->GetDevice(IID_PPV_ARGS(&dev))) && dev) {
+                std::lock_guard<std::mutex> lock(g_queueCaptureMutex);
+                auto& slot = g_deviceLatestDirectQueue[dev.Get()];
+                if (slot != pQueue) {
+                    slot = pQueue;
+                    Logger::Info("Observed DX12 direct command queue: %p (dev=%p)", pQueue, dev.Get());
+                }
+            }
         }
     }
     g_origExecuteCommandLists(pQueue, NumCommandLists, ppCommandLists);
+}
+
+HRESULT STDMETHODCALLTYPE DetourCreateSwapChainForHwnd(
+    IDXGIFactory2* pFactory, IUnknown* pDevice, HWND hWnd,
+    const DXGI_SWAP_CHAIN_DESC1* pDesc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+    IDXGIOutput* pRestrictToOutput, IDXGISwapChain1** ppSwapChain) {
+    HRESULT hr = g_origCreateSwapChainForHwnd(
+        pFactory, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && g_internalDx12Depth == 0) {
+        RecordSwapChainQueue(*ppSwapChain, pDevice);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DetourCreateSwapChainForCoreWindow(
+    IDXGIFactory2* pFactory, IUnknown* pDevice, IUnknown* pWindow,
+    const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pRestrictToOutput,
+    IDXGISwapChain1** ppSwapChain) {
+    HRESULT hr = g_origCreateSwapChainForCoreWindow(
+        pFactory, pDevice, pWindow, pDesc, pRestrictToOutput, ppSwapChain);
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && g_internalDx12Depth == 0) {
+        RecordSwapChainQueue(*ppSwapChain, pDevice);
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE DetourCreateSwapChainForComposition(
+    IDXGIFactory2* pFactory, IUnknown* pDevice,
+    const DXGI_SWAP_CHAIN_DESC1* pDesc, IDXGIOutput* pRestrictToOutput,
+    IDXGISwapChain1** ppSwapChain) {
+    HRESULT hr = g_origCreateSwapChainForComposition(
+        pFactory, pDevice, pDesc, pRestrictToOutput, ppSwapChain);
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && g_internalDx12Depth == 0) {
+        RecordSwapChainQueue(*ppSwapChain, pDevice);
+    }
+    return hr;
 }
 
 // ---------- Dummy Device / Vtable Discovery ----------
@@ -528,24 +909,64 @@ struct DummyWindow {
     }
 };
 
-bool ResolveVtables(void*& outPresent, void*& outResizeBuffers, void*& outPresent1, void*& outExecCmdLists) {
+struct ResolvedVtables {
+    void* present = nullptr;
+    void* resizeBuffers = nullptr;
+    void* present1 = nullptr;
+    void* resizeBuffers1 = nullptr;
+    void* execCmdLists = nullptr;
+    void* createScForHwnd = nullptr;
+    void* createScForCoreWindow = nullptr;
+    void* createScForComposition = nullptr;
+};
+
+void CaptureSwapChainVtables(IDXGISwapChain* sc, ResolvedVtables& out) {
+    if (!sc) return;
+    void** scVtable = *reinterpret_cast<void***>(sc);
+    out.present = scVtable[8];        // IDXGISwapChain::Present
+    out.resizeBuffers = scVtable[13]; // IDXGISwapChain::ResizeBuffers
+
+    ComPtr<IDXGISwapChain1> sc1;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+        void** sc1Vtable = *reinterpret_cast<void***>(sc1.Get());
+        out.present1 = sc1Vtable[22]; // IDXGISwapChain1::Present1
+    }
+
+    ComPtr<IDXGISwapChain3> sc3;
+    if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&sc3))) && sc3) {
+        void** sc3Vtable = *reinterpret_cast<void***>(sc3.Get());
+        out.resizeBuffers1 = sc3Vtable[39]; // IDXGISwapChain3::ResizeBuffers1
+    }
+}
+
+bool ResolveVtables(ResolvedVtables& out) {
     DummyWindow dummy;
     if (!dummy.Create()) {
         Logger::Error("Failed to create dummy window");
         return false;
     }
 
-    // Try DX12 dummy first (gives us both DXGI SwapChain1 and ID3D12CommandQueue vtables)
+    ScopedInternalDx12 internalGuard;
+
+    // Resolve IDXGIFactory2 + DX12 CommandQueue + SwapChain3 vtables
     ComPtr<IDXGIFactory4> factory;
-    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory) {
+        ComPtr<IDXGIFactory2> factory2;
+        if (SUCCEEDED(factory.As(&factory2)) && factory2) {
+            void** fVtable = *reinterpret_cast<void***>(factory2.Get());
+            out.createScForHwnd = fVtable[15];        // IDXGIFactory2::CreateSwapChainForHwnd
+            out.createScForCoreWindow = fVtable[16];  // IDXGIFactory2::CreateSwapChainForCoreWindow
+            out.createScForComposition = fVtable[24]; // IDXGIFactory2::CreateSwapChainForComposition
+        }
+
         ComPtr<ID3D12Device> dev12;
-        if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12)))) {
+        if (SUCCEEDED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12))) && dev12) {
             D3D12_COMMAND_QUEUE_DESC qdesc{};
             qdesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
             ComPtr<ID3D12CommandQueue> queue;
-            if (SUCCEEDED(dev12->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue)))) {
+            if (SUCCEEDED(dev12->CreateCommandQueue(&qdesc, IID_PPV_ARGS(&queue))) && queue) {
                 void** qVtable = *reinterpret_cast<void***>(queue.Get());
-                outExecCmdLists = qVtable[10]; // ID3D12CommandQueue::ExecuteCommandLists
+                out.execCmdLists = qVtable[10]; // ID3D12CommandQueue::ExecuteCommandLists
 
                 DXGI_SWAP_CHAIN_DESC1 scDesc{};
                 scDesc.BufferCount = 2;
@@ -558,11 +979,8 @@ bool ResolveVtables(void*& outPresent, void*& outResizeBuffers, void*& outPresen
 
                 ComPtr<IDXGISwapChain1> swapChain1;
                 if (SUCCEEDED(factory->CreateSwapChainForHwnd(
-                        queue.Get(), dummy.hwnd, &scDesc, nullptr, nullptr, &swapChain1))) {
-                    void** scVtable = *reinterpret_cast<void***>(swapChain1.Get());
-                    outPresent = scVtable[8];       // IDXGISwapChain::Present
-                    outResizeBuffers = scVtable[13]; // IDXGISwapChain::ResizeBuffers
-                    outPresent1 = scVtable[22];     // IDXGISwapChain1::Present1
+                        queue.Get(), dummy.hwnd, &scDesc, nullptr, nullptr, &swapChain1)) && swapChain1) {
+                    CaptureSwapChainVtables(swapChain1.Get(), out);
                     Logger::Info("Resolved vtables via DX12 dummy device");
                     return true;
                 }
@@ -570,7 +988,7 @@ bool ResolveVtables(void*& outPresent, void*& outResizeBuffers, void*& outPresen
         }
     }
 
-    // Fallback: DX11 dummy
+    // Fallback: DX11 dummy (keeps execCmdLists & IDXGIFactory2 vtables if already resolved above)
     DXGI_SWAP_CHAIN_DESC scDesc{};
     scDesc.BufferCount = 2;
     scDesc.BufferDesc.Width = 100;
@@ -588,16 +1006,8 @@ bool ResolveVtables(void*& outPresent, void*& outResizeBuffers, void*& outPresen
     D3D_FEATURE_LEVEL fl{};
     if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-            D3D11_SDK_VERSION, &scDesc, &swapChain, &dev11, &fl, &ctx11))) {
-        void** scVtable = *reinterpret_cast<void***>(swapChain.Get());
-        outPresent = scVtable[8];
-        outResizeBuffers = scVtable[13];
-
-        ComPtr<IDXGISwapChain1> sc1;
-        if (SUCCEEDED(swapChain.As(&sc1))) {
-            void** sc1Vtable = *reinterpret_cast<void***>(sc1.Get());
-            outPresent1 = sc1Vtable[22];
-        }
+            D3D11_SDK_VERSION, &scDesc, &swapChain, &dev11, &fl, &ctx11)) && swapChain) {
+        CaptureSwapChainVtables(swapChain.Get(), out);
         Logger::Info("Resolved vtables via DX11 dummy device");
         return true;
     }
@@ -609,34 +1019,54 @@ bool ResolveVtables(void*& outPresent, void*& outResizeBuffers, void*& outPresen
 } // namespace
 
 bool DxHook::Initialize() {
-    void* pPresent = nullptr;
-    void* pResizeBuffers = nullptr;
-    void* pPresent1 = nullptr;
-    void* pExecCmdLists = nullptr;
-
-    if (!ResolveVtables(pPresent, pResizeBuffers, pPresent1, pExecCmdLists)) {
+    ResolvedVtables vt{};
+    if (!ResolveVtables(vt)) {
         return false;
     }
 
     bool ok = true;
     ok &= HookManager::CreateAndEnable(
-        pPresent, reinterpret_cast<void*>(&DetourPresent),
+        vt.present, reinterpret_cast<void*>(&DetourPresent),
         reinterpret_cast<void**>(&g_origPresent), "IDXGISwapChain::Present");
 
     ok &= HookManager::CreateAndEnable(
-        pResizeBuffers, reinterpret_cast<void*>(&DetourResizeBuffers),
+        vt.resizeBuffers, reinterpret_cast<void*>(&DetourResizeBuffers),
         reinterpret_cast<void**>(&g_origResizeBuffers), "IDXGISwapChain::ResizeBuffers");
 
-    if (pPresent1) {
+    if (vt.present1) {
         HookManager::CreateAndEnable(
-            pPresent1, reinterpret_cast<void*>(&DetourPresent1),
+            vt.present1, reinterpret_cast<void*>(&DetourPresent1),
             reinterpret_cast<void**>(&g_origPresent1), "IDXGISwapChain1::Present1");
     }
 
-    if (pExecCmdLists) {
+    if (vt.resizeBuffers1) {
         HookManager::CreateAndEnable(
-            pExecCmdLists, reinterpret_cast<void*>(&DetourExecuteCommandLists),
+            vt.resizeBuffers1, reinterpret_cast<void*>(&DetourResizeBuffers1),
+            reinterpret_cast<void**>(&g_origResizeBuffers1), "IDXGISwapChain3::ResizeBuffers1");
+    }
+
+    if (vt.execCmdLists) {
+        HookManager::CreateAndEnable(
+            vt.execCmdLists, reinterpret_cast<void*>(&DetourExecuteCommandLists),
             reinterpret_cast<void**>(&g_origExecuteCommandLists), "ID3D12CommandQueue::ExecuteCommandLists");
+    }
+
+    if (vt.createScForCoreWindow) {
+        HookManager::CreateAndEnable(
+            vt.createScForCoreWindow, reinterpret_cast<void*>(&DetourCreateSwapChainForCoreWindow),
+            reinterpret_cast<void**>(&g_origCreateSwapChainForCoreWindow), "IDXGIFactory2::CreateSwapChainForCoreWindow");
+    }
+
+    if (vt.createScForHwnd) {
+        HookManager::CreateAndEnable(
+            vt.createScForHwnd, reinterpret_cast<void*>(&DetourCreateSwapChainForHwnd),
+            reinterpret_cast<void**>(&g_origCreateSwapChainForHwnd), "IDXGIFactory2::CreateSwapChainForHwnd");
+    }
+
+    if (vt.createScForComposition) {
+        HookManager::CreateAndEnable(
+            vt.createScForComposition, reinterpret_cast<void*>(&DetourCreateSwapChainForComposition),
+            reinterpret_cast<void**>(&g_origCreateSwapChainForComposition), "IDXGIFactory2::CreateSwapChainForComposition");
     }
 
     return ok;
@@ -644,41 +1074,17 @@ bool DxHook::Initialize() {
 
 void DxHook::Shutdown() {
     g_shuttingDown.store(true);
+    g_captureQueuesActive.store(false, std::memory_order_relaxed);
+    ClearCapturedQueues();
+
     std::lock_guard<std::mutex> lock(g_renderMutex);
-    ItemIcons::Clear();
 
     if (g_backend == BackendType::DX12) {
-        ReleaseDx12Targets();
-        InputManager::Shutdown();
-
-    if (g_imguiCreated) {
-            ImGui_ImplDX12_Shutdown();
-        }
-        g_dx12DynamicTextures.clear();
-        g_dx12NextSrvSlot = 1;
-        g_dx12Frames.clear();
-        g_d3d12UploadList.Reset();
-        g_d3d12UploadAlloc.Reset();
-        g_d3d12CmdList.Reset();
-        g_d3d12RtvHeap.Reset();
-        g_d3d12SrvHeap.Reset();
-        g_d3d12Fence.Reset();
-        if (g_d3d12FenceEvent) {
-            CloseHandle(g_d3d12FenceEvent);
-            g_d3d12FenceEvent = nullptr;
-        }
-        g_d3d12Queue.Reset();
-        g_d3d12Device.Reset();
+        CleanupDx12Resources();
     } else if (g_backend == BackendType::DX11) {
-        InputManager::Shutdown();
-
-    if (g_imguiCreated) {
-            ImGui_ImplDX11_Shutdown();
-        }
-        g_dx11DynamicSrvs.clear();
-        g_d3d11Rtv.Reset();
-        g_d3d11Context.Reset();
-        g_d3d11Device.Reset();
+        CleanupDx11Resources();
+    } else {
+        ItemIcons::Clear();
     }
 
     InputManager::Shutdown();
@@ -753,8 +1159,14 @@ void* DxHook::CreateTextureFromRgba(const uint8_t* rgba, uint32_t width, uint32_
             return nullptr;
         }
 
-        UINT rowPitch = (width * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
-        UINT64 uploadSize = static_cast<UINT64>(rowPitch) * height;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        UINT numRows = 0;
+        UINT64 rowSizeInBytes = 0;
+        UINT64 uploadSize = 0;
+        g_d3d12Device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &numRows, &rowSizeInBytes, &uploadSize);
+        if (uploadSize == 0 || footprint.Footprint.RowPitch == 0) {
+            return nullptr;
+        }
 
         D3D12_HEAP_PROPERTIES uploadHeap{};
         uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -781,11 +1193,12 @@ void* DxHook::CreateTextureFromRgba(const uint8_t* rgba, uint32_t width, uint32_
         if (FAILED(uploadBuf->Map(0, &readRange, &mapped)) || !mapped) {
             return nullptr;
         }
-        auto* dstBytes = static_cast<uint8_t*>(mapped);
+        auto* dstBytes = static_cast<uint8_t*>(mapped) + footprint.Offset;
+        const size_t copyRowBytes = static_cast<size_t>(width) * 4;
         for (uint32_t y = 0; y < height; ++y) {
-            std::memcpy(dstBytes + static_cast<size_t>(y) * rowPitch,
-                        rgba + static_cast<size_t>(y) * width * 4,
-                        static_cast<size_t>(width) * 4);
+            std::memcpy(dstBytes + static_cast<size_t>(y) * footprint.Footprint.RowPitch,
+                        rgba + static_cast<size_t>(y) * copyRowBytes,
+                        copyRowBytes);
         }
         uploadBuf->Unmap(0, nullptr);
 
@@ -800,12 +1213,7 @@ void* DxHook::CreateTextureFromRgba(const uint8_t* rgba, uint32_t width, uint32_
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = uploadBuf.Get();
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint.Offset = 0;
-        srcLoc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        srcLoc.PlacedFootprint.Footprint.Width = width;
-        srcLoc.PlacedFootprint.Footprint.Height = height;
-        srcLoc.PlacedFootprint.Footprint.Depth = 1;
-        srcLoc.PlacedFootprint.Footprint.RowPitch = rowPitch;
+        srcLoc.PlacedFootprint = footprint;
 
         g_d3d12UploadList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
@@ -819,13 +1227,16 @@ void* DxHook::CreateTextureFromRgba(const uint8_t* rgba, uint32_t width, uint32_
 
         if (FAILED(g_d3d12UploadList->Close())) return nullptr;
 
-        ID3D12CommandList* lists[] = {g_d3d12UploadList.Get()};
-        if (g_origExecuteCommandLists) {
-            g_origExecuteCommandLists(g_d3d12Queue.Get(), 1, lists);
-        } else {
-            g_d3d12Queue->ExecuteCommandLists(1, lists);
+        {
+            ScopedInternalDx12 internalGuard;
+            ID3D12CommandList* lists[] = {g_d3d12UploadList.Get()};
+            if (g_origExecuteCommandLists) {
+                g_origExecuteCommandLists(g_d3d12Queue.Get(), 1, lists);
+            } else {
+                g_d3d12Queue->ExecuteCommandLists(1, lists);
+            }
+            WaitForDx12GpuIdle();
         }
-        WaitForDx12GpuIdle();
 
         UINT slot = g_dx12NextSrvSlot++;
         UINT inc = g_d3d12Device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
