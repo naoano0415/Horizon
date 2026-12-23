@@ -30,38 +30,71 @@ struct MsvcStringView {
 };
 
 using GetPlayerPosFn = Vec3*(__fastcall*)(void* self, Vec3* outPos);
-using HudScreenCheckFn = void(__fastcall*)(void* self, void* screenCtx);
-using IsScreenFn = bool(__fastcall*)(void* screenCtx, const MsvcStringView* name);
+using UiSceneRenderFn = void(__fastcall*)(void* self, void* screenCtx, void* frameRenderObj);
 using IntentSprintFn = void(__fastcall*)(
     void* a1, void* a2, void* a3, void* a4,
     void* a5, void* a6, void* a7, void* a8,
     void* a9, void* a10, void* a11, void* a12,
     void* a13, void* a14, void* a15, void* a16);
 using ContainerModelGetFn = void*(__fastcall*)(void* self, void* outRet);
+using GetLocalPlayerFn = void*(__fastcall*)(void* clientInstance);
+using GetArmorContainerFn = void*(__fastcall*)(void* entityCtx);
+using GetTimeOfDayFn = float(__fastcall*)(void* dim, int time, float a);
+using RenderOutlineSelectionFn = void(__fastcall*)(
+    void* self, void* baseActorRenderCtx, void* block, void* region, void* pos);
+using RenderHitSelectFn = void(__fastcall*)(
+    void* self, void* baseActorRenderCtx, void* region, void* pos, void* block);
+using RenderMeshImmediatelyFn = void(__fastcall*)(
+    void* screenCtx, void* tess, void* matPtr, void* a4, void* a5, void* a6);
 
 GetPlayerPosFn g_origGetPlayerPos = nullptr;
-HudScreenCheckFn g_origHudScreenCheck = nullptr;
+UiSceneRenderFn g_origUiSceneRender = nullptr;
 IntentSprintFn g_origIntentSprint = nullptr;
 ContainerModelGetFn g_origInvModelGet = nullptr;
 ContainerModelGetFn g_origArmorModelGet = nullptr;
+GetArmorContainerFn g_getArmorContainerFn = nullptr;
+GetTimeOfDayFn g_origGetTimeOfDay = nullptr;
+RenderOutlineSelectionFn g_origRenderOutlineSelection = nullptr;
+RenderHitSelectFn g_renderHitSelectFn = nullptr;
+RenderMeshImmediatelyFn g_origRenderMeshImmediately = nullptr;
 
 std::mutex g_stateMutex;
 GameState g_state;
 std::mutex g_invMutex;
 InventorySnapshot g_invSnapshot;
+std::string g_localPlayerName;
 std::atomic<ULONGLONG> g_lastInvRefreshMs{0};
+
+// Time Changer state (visual-only OverworldDimension::getTimeOfDay override)
+std::atomic<bool> g_timeChangerEnabled{false};
+std::atomic<float> g_timeChangerTicks{6000.0f};
+
+// Block Outline state (LevelRendererPlayer::renderOutlineSelection + renderMeshImmediately + renderHitSelect)
+std::atomic<bool> g_outlineEnabled{false};
+std::atomic<bool> g_outlineFill{true};
+std::atomic<bool> g_outlineRainbow{false};
+std::mutex g_outlineColorMutex;
+float g_outlineLineColor[4] = {0.22f, 0.74f, 0.97f, 0.95f};
+float g_outlineFillColor[4] = {0.22f, 0.74f, 0.97f, 0.28f};
+thread_local bool g_inOutlineSelection = false;
 std::atomic<ULONGLONG> g_lastArmorRefreshMs{0};
 std::atomic<uint32_t> g_invHookCalls{0};
 std::atomic<uintptr_t> g_lastArmorModel{0};
 std::atomic<uintptr_t> g_armorModelVt{0};
+std::atomic<uintptr_t> g_livePlayerAddr{0};
 std::atomic<bool> g_shuttingDown{false};
 std::atomic<bool> g_scanRunning{false};
+std::atomic<bool> g_scanCompleted{false};
 std::atomic<bool> g_hooksInstalled{false};
 
 std::atomic<uint32_t> g_getPosCalls{0};
 std::atomic<uint32_t> g_hudCheckCalls{0};
 std::atomic<uint32_t> g_sprintHookCalls{0};
 std::atomic<ULONGLONG> g_lastPosTimeMs{0};
+std::atomic<ULONGLONG> g_lastSprintTimeMs{0};
+std::atomic<ULONGLONG> g_lastHudCheckTimeMs{0};
+std::atomic<ULONGLONG> g_lastHudSceneTimeMs{0};
+std::atomic<ULONGLONG> g_lastMenuSceneTimeMs{0};
 std::atomic<bool> g_hasScreenInfo{false};
 std::atomic<bool> g_isHudScreen{false};
 
@@ -87,32 +120,56 @@ Vec3 g_prevPos{};
 ULONGLONG g_prevSpeedTimeMs = 0;
 float g_smoothedSpeed = 0.0f;
 
-// Known Minecraft Education screen names to probe via vtable+0x1C0 isScreen()
-constexpr const char* kKnownScreens[] = {
-    "hud_screen",
-    "pause_screen",
-    "start_screen",
-    "play_screen",
-    "inventory_screen",
-    "creative_inventory_screen",
-    "chat_screen",
-    "settings_screen",
-    "death_screen",
-    "progress_screen",
-    "code_builder_screen",
-};
+// Read the exact UIControl root screen name from UIScene / screenCtx.
+// Verified in live Minecraft Education 26.32 (getScreenName @ rva=0x7ABB1B0):
+//   screenCtx + 0x40 -> VisualTree*
+//   VisualTree + 0x48 -> shared_ptr holder
+//   [VisualTree + 0x48] + 0x08 -> UIControl* rootCtrl
+//   rootCtrl + 0x20 -> MSVC std::string mName (e.g. "hud_screen", "hud_crosshair_screen", "pause_screen")
+bool ReadScreenNameFromCtx(void* screenCtx, std::string& outName) {
+    uintptr_t ctx = reinterpret_cast<uintptr_t>(screenCtx);
+    if (ctx < 0x10000) return false;
+    uintptr_t visualTree = 0;
+    if (!SafeReadVal(ctx + 0x40, visualTree) || visualTree < 0x10000) return false;
+    uintptr_t rootHolder = 0;
+    if (!SafeReadVal(visualTree + 0x48, rootHolder) || rootHolder < 0x10000) return false;
+    uintptr_t rootCtrl = 0;
+    if (!SafeReadVal(rootHolder + 0x08, rootCtrl) || rootCtrl < 0x10000) return false;
+    return SafeReadMsvcString(rootCtrl + 0x20, outName) && !outName.empty();
+}
 
-bool CallIsScreenSafe(void* screenCtx, const char* name, bool& outResult) {
+bool IsHudSceneName(const std::string& name) {
+    return name == "hud_screen" || name == "hud_crosshair_screen";
+}
+
+bool IsPassiveOverlayScreenName(const std::string& name) {
+    return name == "toast_screen" || name == "debug_screen";
+}
+
+void RefreshInventoryFromPlayer(uintptr_t playerAddr);
+
+uintptr_t CallGetLocalPlayerSafe(void* posObj) {
+    if (!posObj || reinterpret_cast<uintptr_t>(posObj) < 0x10000) return 0;
     __try {
-        uintptr_t vtable = *reinterpret_cast<uintptr_t*>(screenCtx);
-        if (vtable < 0x10000) return false;
-        auto fn = *reinterpret_cast<IsScreenFn*>(vtable + 0x1C0);
-        if (!fn) return false;
-        MsvcStringView sv{name, std::strlen(name)};
-        outResult = fn(screenCtx, &sv);
-        return true;
+        uintptr_t ci = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(posObj) + 0x50);
+        if (ci < 0x10000) return 0;
+        uintptr_t vt = *reinterpret_cast<uintptr_t*>(ci);
+        if (vt < 0x10000) return 0;
+        auto fn = *reinterpret_cast<GetLocalPlayerFn*>(vt + 0xF8);
+        if (!fn || reinterpret_cast<uintptr_t>(fn) < 0x10000) return 0;
+        return reinterpret_cast<uintptr_t>(fn(reinterpret_cast<void*>(ci)));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        return 0;
+    }
+}
+
+uintptr_t CallGetArmorContainerSafe(uintptr_t playerAddr) {
+    if (!g_getArmorContainerFn || playerAddr < 0x10000) return 0;
+    __try {
+        return reinterpret_cast<uintptr_t>(
+            g_getArmorContainerFn(reinterpret_cast<void*>(playerAddr + 0x08)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
     }
 }
 
@@ -126,6 +183,17 @@ Vec3* __fastcall DetourGetPlayerPos(void* self, Vec3* outPos) {
             uint32_t calls = ++g_getPosCalls;
             ULONGLONG now = GetTickCount64();
             g_lastPosTimeMs.store(now);
+
+            // Live inventory + armor + arrows refresh directly from ClientInstance::getLocalPlayer()
+            // without ever needing to open the inventory screen (matching Flarial/Latite/Horion)
+            ULONGLONG prevRefresh = g_lastInvRefreshMs.load(std::memory_order_relaxed);
+            if (now - prevRefresh >= 100) {
+                uintptr_t lp = CallGetLocalPlayerSafe(self);
+                if (lp > 0x10000) {
+                    g_livePlayerAddr.store(lp, std::memory_order_relaxed);
+                    RefreshInventoryFromPlayer(lp);
+                }
+            }
 
             std::lock_guard<std::mutex> lock(g_stateMutex);
             if (g_prevSpeedTimeMs != 0 && now > g_prevSpeedTimeMs) {
@@ -159,31 +227,47 @@ Vec3* __fastcall DetourGetPlayerPos(void* self, Vec3* outPos) {
     return ret;
 }
 
-void __fastcall DetourHudScreenCheck(void* self, void* screenCtx) {
-    g_origHudScreenCheck(self, screenCtx);
+void __fastcall DetourUiSceneRender(void* self, void* screenCtx, void* frameRenderObj) {
+    g_origUiSceneRender(self, screenCtx, frameRenderObj);
 
-    if (!g_shuttingDown.load() && screenCtx) {
+    if (!g_shuttingDown.load() && self) {
         uint32_t calls = ++g_hudCheckCalls;
+        ULONGLONG now = GetTickCount64();
 
-        // Probe active screen name every 10 calls to keep overhead negligible
-        std::string detected;
-        if ((calls % 10) == 1) {
-            for (const char* name : kKnownScreens) {
-                bool match = false;
-                if (CallIsScreenSafe(screenCtx, name, match) && match) {
-                    detected = name;
-                    break;
+        std::string sceneName;
+        if (ReadScreenNameFromCtx(self, sceneName)) {
+            g_hasScreenInfo.store(true, std::memory_order_relaxed);
+            g_lastHudCheckTimeMs.store(now, std::memory_order_relaxed);
+
+            if (IsHudSceneName(sceneName)) {
+                g_lastHudSceneTimeMs.store(now, std::memory_order_relaxed);
+            } else if (!IsPassiveOverlayScreenName(sceneName)) {
+                g_lastMenuSceneTimeMs.store(now, std::memory_order_relaxed);
+            }
+
+            ULONGLONG lastHud = g_lastHudSceneTimeMs.load(std::memory_order_relaxed);
+            ULONGLONG lastMenu = g_lastMenuSceneTimeMs.load(std::memory_order_relaxed);
+            bool hudActive = (lastHud != 0) && (now - lastHud <= 250);
+            bool menuActive = (lastMenu != 0) && (now - lastMenu <= 150);
+            bool effectiveHud = hudActive && !menuActive;
+            bool prevEffectiveHud = g_isHudScreen.exchange(effectiveHud, std::memory_order_relaxed);
+
+            bool isMenuScene = !IsHudSceneName(sceneName) && !IsPassiveOverlayScreenName(sceneName);
+            if ((prevEffectiveHud != effectiveHud) || (calls % 60) == 1 || (isMenuScene && (calls % 15) == 1)) {
+                std::string displayName = effectiveHud ? std::string("hud_screen") : (isMenuScene ? sceneName : std::string());
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                g_state.hudCheckCalls = calls;
+                g_state.lastScreenCtx = reinterpret_cast<uintptr_t>(self);
+                if (!displayName.empty() && g_state.screenName != displayName) {
+                    Logger::Info("UIScene::render screen: %s -> %s (effectiveHud=%d)",
+                                 g_state.screenName.c_str(), displayName.c_str(), effectiveHud ? 1 : 0);
+                    g_state.screenName = std::move(displayName);
                 }
             }
-        }
-
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        g_state.hudCheckCalls = calls;
-        g_state.lastScreenCtx = reinterpret_cast<uintptr_t>(screenCtx);
-        if (!detected.empty()) {
-            g_hasScreenInfo.store(true);
-            g_isHudScreen.store(detected == "hud_screen");
-            g_state.screenName = detected;
+        } else if ((calls % 60) == 1) {
+            std::lock_guard<std::mutex> lock(g_stateMutex);
+            g_state.hudCheckCalls = calls;
+            g_state.lastScreenCtx = reinterpret_cast<uintptr_t>(self);
         }
     }
 }
@@ -208,6 +292,102 @@ bool WriteFloatSafe(uintptr_t addr, float val) {
     }
 }
 
+void ComputeRainbowRgb(float& r, float& g, float& b) {
+    double t = static_cast<double>(GetTickCount64() % 4000ULL) / 4000.0;
+    double h = t * 6.0;
+    int i = static_cast<int>(h) % 6;
+    float f = static_cast<float>(h - std::floor(h));
+    float q = 1.0f - f;
+    switch (i) {
+        case 0: r = 1.0f; g = f;    b = 0.0f; break;
+        case 1: r = q;    g = 1.0f; b = 0.0f; break;
+        case 2: r = 0.0f; g = 1.0f; b = f;    break;
+        case 3: r = 0.0f; g = q;    b = 1.0f; break;
+        case 4: r = f;    g = 0.0f; b = 1.0f; break;
+        default: r = 1.0f; g = 0.0f; b = q;   break;
+    }
+}
+
+void WriteShaderColorSafe(void* screenCtx, float r, float g, float b, float a) {
+    if (!screenCtx || reinterpret_cast<uintptr_t>(screenCtx) < 0x10000) return;
+    __try {
+        uintptr_t sc = *reinterpret_cast<uintptr_t*>(reinterpret_cast<uintptr_t>(screenCtx) + 0x30);
+        if (sc < 0x10000) return;
+        auto* col = reinterpret_cast<float*>(sc);
+        col[0] = r;
+        col[1] = g;
+        col[2] = b;
+        col[3] = a;
+        *reinterpret_cast<uint8_t*>(sc + 0x10) = 1; // ShaderColor::dirty = true
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+float __fastcall DetourGetTimeOfDay(void* dim, int time, float a) {
+    if (!g_shuttingDown.load() && g_timeChangerEnabled.load(std::memory_order_relaxed)) {
+        float ticks = g_timeChangerTicks.load(std::memory_order_relaxed);
+        float norm = std::fmod(ticks / 24000.0f - 0.25f, 1.0f);
+        if (norm < 0.0f) norm += 1.0f;
+        return norm;
+    }
+    return g_origGetTimeOfDay(dim, time, a);
+}
+
+void __fastcall DetourRenderMeshImmediately(
+    void* screenCtx, void* tess, void* matPtr, void* a4, void* a5, void* a6) {
+    if (!g_shuttingDown.load() && g_inOutlineSelection && g_outlineEnabled.load(std::memory_order_relaxed)) {
+        float c[4]{};
+        {
+            std::lock_guard<std::mutex> lock(g_outlineColorMutex);
+            std::memcpy(c, g_outlineLineColor, sizeof(c));
+        }
+        if (g_outlineRainbow.load(std::memory_order_relaxed)) {
+            ComputeRainbowRgb(c[0], c[1], c[2]);
+        }
+        WriteShaderColorSafe(screenCtx, c[0], c[1], c[2], c[3]);
+    }
+    g_origRenderMeshImmediately(screenCtx, tess, matPtr, a4, a5, a6);
+}
+
+void CallRenderHitSelectSafe(void* self, void* baseActorRenderCtx, void* region, void* pos, void* block) {
+    if (!g_renderHitSelectFn) return;
+    __try {
+        g_renderHitSelectFn(self, baseActorRenderCtx, region, pos, block);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall DetourRenderOutlineSelection(
+    void* self, void* baseActorRenderCtx, void* block, void* region, void* pos) {
+    bool active = !g_shuttingDown.load() && g_outlineEnabled.load(std::memory_order_relaxed);
+    if (active) {
+        g_inOutlineSelection = true;
+    }
+    g_origRenderOutlineSelection(self, baseActorRenderCtx, block, region, pos);
+    if (active) {
+        g_inOutlineSelection = false;
+
+        if (g_outlineFill.load(std::memory_order_relaxed) && g_renderHitSelectFn && baseActorRenderCtx) {
+            uintptr_t screenCtxAddr = 0;
+            if (SafeReadVal(reinterpret_cast<uintptr_t>(baseActorRenderCtx) + 0x28, screenCtxAddr) &&
+                screenCtxAddr > 0x10000) {
+                float fc[4]{};
+                {
+                    std::lock_guard<std::mutex> lock(g_outlineColorMutex);
+                    std::memcpy(fc, g_outlineFillColor, sizeof(fc));
+                }
+                if (g_outlineRainbow.load(std::memory_order_relaxed)) {
+                    ComputeRainbowRgb(fc[0], fc[1], fc[2]);
+                }
+                void* screenCtx = reinterpret_cast<void*>(screenCtxAddr);
+                WriteShaderColorSafe(screenCtx, fc[0], fc[1], fc[2], fc[3]);
+                CallRenderHitSelectSafe(self, baseActorRenderCtx, region, pos, block);
+                WriteShaderColorSafe(screenCtx, 1.0f, 1.0f, 1.0f, 1.0f);
+            }
+        }
+    }
+}
+
 void __fastcall DetourIntentSprint(
     void* a1, void* a2, void* a3, void* a4,
     void* a5, void* a6, void* a7, void* a8,
@@ -217,6 +397,7 @@ void __fastcall DetourIntentSprint(
 
     if (!g_shuttingDown.load() && a11 && a12 && a14) {
         uint32_t calls = ++g_sprintHookCalls;
+        g_lastSprintTimeMs.store(GetTickCount64(), std::memory_order_relaxed);
         if (calls == 1 || (calls % 60) == 0) {
             std::lock_guard<std::mutex> lock(g_stateMutex);
             g_state.sprintHookCalls = calls;
@@ -355,8 +536,95 @@ void ReadArmorFromModel(uintptr_t armorModelAddr) {
     g_invSnapshot.armor = std::move(armor);
 }
 
+void RefreshInventoryFromPlayer(uintptr_t playerAddr) {
+    if (g_shuttingDown.load() || playerAddr < 0x10000) return;
+
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG prev = g_lastInvRefreshMs.load();
+    if (now - prev < 100) return;
+    if (!g_lastInvRefreshMs.compare_exchange_strong(prev, now)) return;
+
+    constexpr size_t kItemStackSize = 0x98;
+
+    // 1. Live main inventory + hotbar + arrow count from Player::mSupplies->mInventory
+    uintptr_t supplies = 0, inv = 0, vecBegin = 0, vecEnd = 0;
+    bool gotInv = false;
+    std::array<ItemSlotInfo, 36> items{};
+    int32_t arrows = 0;
+    if (SafeReadVal(playerAddr + 0x5B8, supplies) && supplies > 0x10000 &&
+        SafeReadVal(supplies + 0xB8, inv) && inv > 0x10000 &&
+        SafeReadVal(inv + 0x198, vecBegin) && SafeReadVal(inv + 0x1A0, vecEnd) &&
+        vecBegin > 0x10000 && vecEnd > vecBegin) {
+        size_t count = (vecEnd - vecBegin) / kItemStackSize;
+        if (count >= 36 && count <= 64) {
+            gotInv = true;
+            for (size_t i = 0; i < 36; ++i) {
+                ReadItemStackSlot(vecBegin + i * kItemStackSize, items[i]);
+                if (!items[i].empty && items[i].rawId == "arrow") {
+                    arrows += items[i].count;
+                }
+            }
+        }
+    }
+
+    // 2. Live 4-slot armor directly from Player + 0x08 via getArmorContainer() -> SimpleContainer::mItems
+    bool gotArmor = false;
+    std::array<ItemSlotInfo, 4> armor{};
+    uintptr_t armorCont = CallGetArmorContainerSafe(playerAddr);
+    if (armorCont > 0x10000) {
+        uintptr_t aBegin = 0, aEnd = 0;
+        if (SafeReadVal(armorCont + 0x198, aBegin) && SafeReadVal(armorCont + 0x1A0, aEnd) &&
+            aBegin > 0x10000 && aEnd > aBegin) {
+            size_t aCount = (aEnd - aBegin) / kItemStackSize;
+            if (aCount >= 4 && aCount <= 16) {
+                gotArmor = true;
+                for (size_t i = 0; i < 4; ++i) {
+                    ReadItemStackSlot(aBegin + i * kItemStackSize, armor[i]);
+                }
+            }
+        }
+    }
+
+    if (gotInv || gotArmor) {
+        std::lock_guard<std::mutex> lock(g_invMutex);
+        g_invSnapshot.valid = true;
+        if (gotInv) {
+            g_invSnapshot.items = std::move(items);
+            g_invSnapshot.totalArrows = arrows;
+        }
+        if (gotArmor) {
+            g_invSnapshot.armor = std::move(armor);
+        }
+    }
+
+    if (!gotArmor) {
+        uintptr_t armorModel = g_lastArmorModel.load();
+        if (armorModel > 0x10000) {
+            ReadArmorFromModel(armorModel);
+        }
+    }
+
+    // Also read local player gamertag from Player + 0xBC0 for Tablist
+    std::string localName;
+    if (SafeReadMsvcString(playerAddr + 0xBC0, localName) && !localName.empty()) {
+        std::lock_guard<std::mutex> lock(g_invMutex);
+        g_localPlayerName = std::move(localName);
+    }
+
+    std::lock_guard<std::mutex> lock(g_stateMutex);
+    g_state.lastPlayerAddr = playerAddr;
+    g_state.invHookCalls = g_invHookCalls.load();
+}
+
 void RefreshInventoryFromInvModel(uintptr_t invModelAddr) {
     if (g_shuttingDown.load() || invModelAddr < 0x10000) return;
+
+    uintptr_t playerAddr = 0;
+    if (SafeReadVal(invModelAddr + 0x118, playerAddr) && playerAddr > 0x10000) {
+        g_livePlayerAddr.store(playerAddr, std::memory_order_relaxed);
+        RefreshInventoryFromPlayer(playerAddr);
+        return;
+    }
 
     ULONGLONG now = GetTickCount64();
     ULONGLONG prev = g_lastInvRefreshMs.load();
@@ -364,54 +632,25 @@ void RefreshInventoryFromInvModel(uintptr_t invModelAddr) {
     if (!g_lastInvRefreshMs.compare_exchange_strong(prev, now)) return;
 
     constexpr size_t kItemStackSize = 0x98;
-    uintptr_t playerAddr = 0;
-    SafeReadVal(invModelAddr + 0x118, playerAddr);
-
-    // Pure read-only inventory snapshot (prefer live Player::mSupplies->mInventory, fallback to invModel+0x100)
     uintptr_t vecBegin = 0, vecEnd = 0;
-    bool gotVec = false;
-    if (playerAddr > 0x10000) {
-        uintptr_t supplies = 0, inv = 0;
-        if (SafeReadVal(playerAddr + 0x5B8, supplies) && supplies > 0x10000 &&
-            SafeReadVal(supplies + 0xB8, inv) && inv > 0x10000 &&
-            SafeReadVal(inv + 0x198, vecBegin) && SafeReadVal(inv + 0x1A0, vecEnd) &&
-            vecBegin > 0x10000 && vecEnd > vecBegin) {
-            size_t count = (vecEnd - vecBegin) / kItemStackSize;
-            if (count >= 36 && count <= 64) gotVec = true;
-        }
-    }
-    if (!gotVec) {
-        if (SafeReadVal(invModelAddr + 0x100, vecBegin) && SafeReadVal(invModelAddr + 0x108, vecEnd) &&
-            vecBegin > 0x10000 && vecEnd > vecBegin) {
-            size_t count = (vecEnd - vecBegin) / kItemStackSize;
-            if (count >= 36 && count <= 64) gotVec = true;
-        }
-    }
-
-    if (gotVec) {
-        std::array<ItemSlotInfo, 36> items{};
-        int32_t arrows = 0;
-        for (size_t i = 0; i < 36; ++i) {
-            ReadItemStackSlot(vecBegin + i * kItemStackSize, items[i]);
-            if (!items[i].empty && items[i].rawId == "arrow") {
-                arrows += items[i].count;
+    if (SafeReadVal(invModelAddr + 0x100, vecBegin) && SafeReadVal(invModelAddr + 0x108, vecEnd) &&
+        vecBegin > 0x10000 && vecEnd > vecBegin) {
+        size_t count = (vecEnd - vecBegin) / kItemStackSize;
+        if (count >= 36 && count <= 64) {
+            std::array<ItemSlotInfo, 36> items{};
+            int32_t arrows = 0;
+            for (size_t i = 0; i < 36; ++i) {
+                ReadItemStackSlot(vecBegin + i * kItemStackSize, items[i]);
+                if (!items[i].empty && items[i].rawId == "arrow") {
+                    arrows += items[i].count;
+                }
             }
+            std::lock_guard<std::mutex> lock(g_invMutex);
+            g_invSnapshot.valid = true;
+            g_invSnapshot.items = std::move(items);
+            g_invSnapshot.totalArrows = arrows;
         }
-        std::lock_guard<std::mutex> lock(g_invMutex);
-        g_invSnapshot.valid = true;
-        g_invSnapshot.items = std::move(items);
-        g_invSnapshot.totalArrows = arrows;
     }
-
-    // Also refresh armor from the last captured ArmorContainerModel (pure read-only, zero game calls)
-    uintptr_t armorModel = g_lastArmorModel.load();
-    if (armorModel > 0x10000) {
-        ReadArmorFromModel(armorModel);
-    }
-
-    std::lock_guard<std::mutex> lock(g_stateMutex);
-    if (playerAddr > 0x10000) g_state.lastPlayerAddr = playerAddr;
-    g_state.invHookCalls = g_invHookCalls.load();
 }
 
 void* __fastcall DetourInvModelGet(void* self, void* outRet) {
@@ -759,7 +998,7 @@ DWORD WINAPI SdkScanThread(LPVOID) {
         g_state.statusMessage = "Scanning Minecraft Education 26.32...";
     }
 
-    Sleep(1000);
+    Sleep(200);
 
     ModuleRange range = GetMainModuleRange();
     Logger::Info("SDK 26.32 scan started: base=%p size=0x%zX",
@@ -769,7 +1008,34 @@ DWORD WINAPI SdkScanThread(LPVOID) {
     uintptr_t fnHudScreenCheck = 0;
     uintptr_t fnSprintTrigger = 0;
 
-    // 1. Resolve getPlayerPosition via "map.position" string XREF
+    // 1. Resolve & hook UIScene::render FIRST via "UIScene - render" string XREF
+    //    (only called for actively rendered UIScenes each frame, matching Horion/Latite/Flarial)
+    auto uiRenderStrs = FindAsciiStrings(range, "UIScene - render");
+    Logger::Info("String 'UIScene - render' matches: %zu", uiRenderStrs.size());
+    for (uintptr_t sAddr : uiRenderStrs) {
+        auto xrefs = FindRipLeaXrefs(range, sAddr);
+        Logger::Info("  UIScene - render @ %p -> %zu xrefs", reinterpret_cast<void*>(sAddr), xrefs.size());
+        for (uintptr_t xref : xrefs) {
+            uintptr_t fnStart = FindFunctionStart(xref);
+            if (fnStart) {
+                fnHudScreenCheck = fnStart;
+                Logger::Info("Resolved UIScene::render @ %p (rva=0x%llX)",
+                             reinterpret_cast<void*>(fnStart),
+                             static_cast<unsigned long long>(fnStart - range.base));
+                break;
+            }
+        }
+        if (fnHudScreenCheck) break;
+    }
+    if (fnHudScreenCheck && !g_origUiSceneRender) {
+        HookManager::CreateAndEnable(
+            reinterpret_cast<void*>(fnHudScreenCheck),
+            reinterpret_cast<void*>(&DetourUiSceneRender),
+            reinterpret_cast<void**>(&g_origUiSceneRender),
+            "Game::UIScene::render");
+    }
+
+    // 2. Resolve & hook getPlayerPosition via "map.position" string XREF
     auto mapPosStrs = FindAsciiStrings(range, "map.position");
     Logger::Info("String 'map.position' matches: %zu", mapPosStrs.size());
     for (uintptr_t sAddr : mapPosStrs) {
@@ -787,24 +1053,12 @@ DWORD WINAPI SdkScanThread(LPVOID) {
         }
         if (fnGetPlayerPos) break;
     }
-
-    // 2. Resolve hud_screen checker via "hud_screen" string XREF
-    auto hudStrs = FindAsciiStrings(range, "hud_screen");
-    Logger::Info("String 'hud_screen' matches: %zu", hudStrs.size());
-    for (uintptr_t sAddr : hudStrs) {
-        auto xrefs = FindRipLeaXrefs(range, sAddr);
-        Logger::Info("  hud_screen @ %p -> %zu xrefs", reinterpret_cast<void*>(sAddr), xrefs.size());
-        for (uintptr_t xref : xrefs) {
-            uintptr_t fnStart = FindFunctionStart(xref);
-            if (fnStart) {
-                fnHudScreenCheck = fnStart;
-                Logger::Info("Resolved hud_screen check fn @ %p (rva=0x%llX)",
-                             reinterpret_cast<void*>(fnStart),
-                             static_cast<unsigned long long>(fnStart - range.base));
-                break;
-            }
-        }
-        if (fnHudScreenCheck) break;
+    if (fnGetPlayerPos && !g_origGetPlayerPos) {
+        HookManager::CreateAndEnable(
+            reinterpret_cast<void*>(fnGetPlayerPos),
+            reinterpret_cast<void*>(&DetourGetPlayerPos),
+            reinterpret_cast<void**>(&g_origGetPlayerPos),
+            "Game::getPlayerPosition");
     }
 
     // 3. Resolve IntentSprintTriggerSystem per-entity callback for native Toggle/Auto Sprint
@@ -895,46 +1149,122 @@ DWORD WINAPI SdkScanThread(LPVOID) {
         Logger::Info("Resolved ArmorModel::_getContainer @ %p (rva=0x%llX)",
                      reinterpret_cast<void*>(fnArmorModelGet),
                      static_cast<unsigned long long>(fnArmorModelGet - range.base));
+        // Resolve the direct getArmorContainer(Player + 0x08) call target at +0x18 (E8 rel32)
+        int32_t rel = 0;
+        if (SafeReadVal(fnArmorModelGet + 0x19, rel)) {
+            uintptr_t getArmorFn = fnArmorModelGet + 0x1D + static_cast<intptr_t>(rel);
+            if (getArmorFn >= range.base + 0x1000 && getArmorFn < range.base + range.size) {
+                g_getArmorContainerFn = reinterpret_cast<GetArmorContainerFn>(getArmorFn);
+                Logger::Info("Resolved getArmorContainer @ %p (rva=0x%llX)",
+                             reinterpret_cast<void*>(getArmorFn),
+                             static_cast<unsigned long long>(getArmorFn - range.base));
+            }
+        }
     } else {
         Logger::Error("ArmorModel::_getContainer pattern not found");
     }
 
-    bool anyHook = false;
+    // 6. Resolve OverworldDimension::getTimeOfDay for visual-only Time Changer
+    uintptr_t fnGetTimeOfDay = FindPattern(
+        range,
+        "48 63 C2 48 69 C8 F1 19 76 05 48 89 CA 48 C1 EA 3F 48 C1 F9 29 01 D1 69 C9 C0 5D 00 00 29 C8");
+    if (fnGetTimeOfDay) {
+        Logger::Info("Resolved OverworldDimension::getTimeOfDay @ %p (rva=0x%llX)",
+                     reinterpret_cast<void*>(fnGetTimeOfDay),
+                     static_cast<unsigned long long>(fnGetTimeOfDay - range.base));
+    } else {
+        Logger::Error("OverworldDimension::getTimeOfDay pattern not found");
+    }
+
+    // 7. Resolve LevelRendererPlayer::renderOutlineSelection + renderMeshImmediately + renderHitSelect for Block Outline
+    uintptr_t fnOutlineSel = FindPattern(
+        range,
+        "55 41 57 41 56 41 54 56 57 53 48 81 EC 10 02 00 00 48 8D AC 24 80 00 00 00 44 0F 29 95 80 01 00 00");
+    uintptr_t fnRenderMeshImm = 0;
+    if (fnOutlineSel) {
+        Logger::Info("Resolved LevelRendererPlayer::renderOutlineSelection @ %p (rva=0x%llX)",
+                     reinterpret_cast<void*>(fnOutlineSel),
+                     static_cast<unsigned long long>(fnOutlineSel - range.base));
+        // Verified at +0xE60: E8 rel32 -> renderMeshImmediately
+        uint8_t op = 0;
+        int32_t rel = 0;
+        if (SafeReadVal(fnOutlineSel + 0xE60, op) && op == 0xE8 && SafeReadVal(fnOutlineSel + 0xE61, rel)) {
+            uintptr_t cand = fnOutlineSel + 0xE65 + static_cast<intptr_t>(rel);
+            if (cand >= range.base + 0x1000 && cand < range.base + range.size) {
+                fnRenderMeshImm = cand;
+                Logger::Info("Resolved renderMeshImmediately @ %p (rva=0x%llX)",
+                             reinterpret_cast<void*>(fnRenderMeshImm),
+                             static_cast<unsigned long long>(fnRenderMeshImm - range.base));
+            }
+        }
+    } else {
+        Logger::Error("LevelRendererPlayer::renderOutlineSelection pattern not found");
+    }
+
+    // Resolve LevelRendererPlayer::renderHitSelect directly adjacent to renderOutlineSelection (+0xF50)
+    // to guarantee zero false matches elsewhere in the binary
+    uintptr_t fnHitSelect = 0;
+    if (fnOutlineSel) {
+        static constexpr uint8_t kHitSelectSig[16] = {
+            0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41,
+            0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x98
+        };
+        uint8_t probe[16]{};
+        uintptr_t cand = fnOutlineSel + 0xF50;
+        if (SafeRead(cand, probe, sizeof(probe)) && std::memcmp(probe, kHitSelectSig, sizeof(kHitSelectSig)) == 0) {
+            fnHitSelect = cand;
+        }
+    }
+    if (fnHitSelect) {
+        g_renderHitSelectFn = reinterpret_cast<RenderHitSelectFn>(fnHitSelect);
+        Logger::Info("Resolved LevelRendererPlayer::renderHitSelect @ %p (rva=0x%llX)",
+                     reinterpret_cast<void*>(fnHitSelect),
+                     static_cast<unsigned long long>(fnHitSelect - range.base));
+    } else {
+        Logger::Error("LevelRendererPlayer::renderHitSelect not found at renderOutlineSelection+0xF50");
+    }
+
+    bool anyHook = (g_origGetPlayerPos != nullptr) || (g_origUiSceneRender != nullptr);
     if (!g_hooksInstalled.load()) {
-        if (fnGetPlayerPos) {
-            anyHook |= HookManager::CreateAndEnable(
-                reinterpret_cast<void*>(fnGetPlayerPos),
-                reinterpret_cast<void*>(&DetourGetPlayerPos),
-                reinterpret_cast<void**>(&g_origGetPlayerPos),
-                "Game::getPlayerPosition");
-        }
-        if (fnHudScreenCheck) {
-            anyHook |= HookManager::CreateAndEnable(
-                reinterpret_cast<void*>(fnHudScreenCheck),
-                reinterpret_cast<void*>(&DetourHudScreenCheck),
-                reinterpret_cast<void**>(&g_origHudScreenCheck),
-                "Game::hudScreenCheck");
-        }
-        if (fnSprintTrigger) {
+        if (fnSprintTrigger && !g_origIntentSprint) {
             anyHook |= HookManager::CreateAndEnable(
                 reinterpret_cast<void*>(fnSprintTrigger),
                 reinterpret_cast<void*>(&DetourIntentSprint),
                 reinterpret_cast<void**>(&g_origIntentSprint),
                 "Game::IntentSprintTriggerSystem");
         }
-        if (fnInvModelGet) {
+        if (fnInvModelGet && !g_origInvModelGet) {
             anyHook |= HookManager::CreateAndEnable(
                 reinterpret_cast<void*>(fnInvModelGet),
                 reinterpret_cast<void*>(&DetourInvModelGet),
                 reinterpret_cast<void**>(&g_origInvModelGet),
                 "Game::InvModelGetContainer");
         }
-        if (fnArmorModelGet) {
+        if (fnArmorModelGet && !g_origArmorModelGet) {
             anyHook |= HookManager::CreateAndEnable(
                 reinterpret_cast<void*>(fnArmorModelGet),
                 reinterpret_cast<void*>(&DetourArmorModelGet),
                 reinterpret_cast<void**>(&g_origArmorModelGet),
                 "Game::ArmorModelGetContainer");
+        }
+        if (fnGetTimeOfDay && !g_origGetTimeOfDay) {
+            anyHook |= HookManager::CreateAndEnable(
+                reinterpret_cast<void*>(fnGetTimeOfDay),
+                reinterpret_cast<void*>(&DetourGetTimeOfDay),
+                reinterpret_cast<void**>(&g_origGetTimeOfDay),
+                "Game::OverworldDimension::getTimeOfDay");
+        }
+        if (fnOutlineSel && fnRenderMeshImm && !g_origRenderOutlineSelection) {
+            anyHook |= HookManager::CreateAndEnable(
+                reinterpret_cast<void*>(fnOutlineSel),
+                reinterpret_cast<void*>(&DetourRenderOutlineSelection),
+                reinterpret_cast<void**>(&g_origRenderOutlineSelection),
+                "Game::LevelRendererPlayer::renderOutlineSelection");
+            anyHook |= HookManager::CreateAndEnable(
+                reinterpret_cast<void*>(fnRenderMeshImm),
+                reinterpret_cast<void*>(&DetourRenderMeshImmediately),
+                reinterpret_cast<void**>(&g_origRenderMeshImmediately),
+                "Game::renderMeshImmediately");
         }
         g_hooksInstalled.store(anyHook);
     }
@@ -962,20 +1292,24 @@ DWORD WINAPI SdkScanThread(LPVOID) {
         }
         g_state.invHookAddr = fnInvModelGet;
         g_state.armorHookAddr = fnArmorModelGet;
+        g_state.timeHookAddr = fnGetTimeOfDay;
+        g_state.outlineHookAddr = fnOutlineSel;
 
         int hookedCount = (fnGetPlayerPos ? 1 : 0) + (fnHudScreenCheck ? 1 : 0) +
                           (fnSprintTrigger ? 1 : 0) + (gammaOptAddr ? 1 : 0) +
                           (fovOptAddr ? 1 : 0) + (guiDataAddr ? 1 : 0) +
-                          ((fnInvModelGet || fnArmorModelGet) ? 1 : 0);
-        if (hookedCount == 7) {
-            g_state.statusMessage = "Active (All 7 SDK targets hooked)";
+                          ((fnInvModelGet || fnArmorModelGet) ? 1 : 0) +
+                          (fnGetTimeOfDay ? 1 : 0) + (fnOutlineSel ? 1 : 0);
+        if (hookedCount == 9) {
+            g_state.statusMessage = "Active (All 9 SDK targets hooked)";
         } else if (hookedCount > 0) {
-            g_state.statusMessage = "Partial (" + std::to_string(hookedCount) + "/7 targets active)";
+            g_state.statusMessage = "Partial (" + std::to_string(hookedCount) + "/9 targets active)";
         } else {
             g_state.statusMessage = "Hooks not found (check horizon.log)";
         }
     }
 
+    g_scanCompleted.store(true, std::memory_order_relaxed);
     g_scanRunning.store(false);
     return 0;
 }
@@ -1191,24 +1525,92 @@ InventorySnapshot GameSdk::GetInventory() {
     return g_invSnapshot;
 }
 
+void GameSdk::UpdateTimeChanger(bool enabled, float timeTicks) {
+    g_timeChangerEnabled.store(enabled, std::memory_order_relaxed);
+    g_timeChangerTicks.store(std::clamp(timeTicks, 0.0f, 24000.0f), std::memory_order_relaxed);
+}
+
+void GameSdk::UpdateBlockOutline(bool enabled, const float lineColor[4],
+                                 bool fillEnabled, const float fillColor[4],
+                                 bool rainbow) {
+    g_outlineEnabled.store(enabled, std::memory_order_relaxed);
+    g_outlineFill.store(fillEnabled, std::memory_order_relaxed);
+    g_outlineRainbow.store(rainbow, std::memory_order_relaxed);
+    if (lineColor && fillColor) {
+        std::lock_guard<std::mutex> lock(g_outlineColorMutex);
+        std::memcpy(g_outlineLineColor, lineColor, sizeof(g_outlineLineColor));
+        std::memcpy(g_outlineFillColor, fillColor, sizeof(g_outlineFillColor));
+    }
+}
+
+std::vector<PlayerListEntryInfo> GameSdk::GetPlayerList() {
+    std::vector<PlayerListEntryInfo> out;
+    std::string localName;
+    {
+        std::lock_guard<std::mutex> lock(g_invMutex);
+        localName = g_localPlayerName;
+    }
+    if (!localName.empty()) {
+        out.push_back({localName, true});
+    }
+    return out;
+}
+
 GameState GameSdk::GetState() {
     std::lock_guard<std::mutex> lock(g_stateMutex);
-    // Mark out-of-world if getPlayerPosition hasn't fired for 3 seconds
-    ULONGLONG lastPos = g_lastPosTimeMs.load();
-    if (lastPos == 0 || (GetTickCount64() - lastPos > 3000)) {
-        g_state.inWorld = false;
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG lastPos = g_lastPosTimeMs.load(std::memory_order_relaxed);
+    ULONGLONG lastSprint = g_lastSprintTimeMs.load(std::memory_order_relaxed);
+    bool posRecent = (lastPos != 0) && (now - lastPos <= 3000);
+    bool sprintRecent = (lastSprint != 0) && (now - lastSprint <= 3000);
+
+    if (!posRecent) {
         g_state.hasPosition = false;
         g_state.speedBps = 0.0f;
     }
+    g_state.inWorld = posRecent || sprintRecent;
     return g_state;
 }
 
 bool GameSdk::HasScreenInfo() {
-    return g_hasScreenInfo.load();
+    if (!g_hasScreenInfo.load(std::memory_order_relaxed)) return false;
+    ULONGLONG last = g_lastHudCheckTimeMs.load(std::memory_order_relaxed);
+    if (last == 0) return false;
+    return (GetTickCount64() - last) <= 2500;
 }
 
 bool GameSdk::IsHudScreen() {
-    return g_isHudScreen.load();
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG lastHud = g_lastHudSceneTimeMs.load(std::memory_order_relaxed);
+    ULONGLONG lastMenu = g_lastMenuSceneTimeMs.load(std::memory_order_relaxed);
+    bool hudActive = (lastHud != 0) && (now - lastHud <= 250);
+    bool menuActive = (lastMenu != 0) && (now - lastMenu <= 150);
+    return hudActive && !menuActive;
+}
+
+bool GameSdk::ShouldShowHud() {
+    // 1. Authoritative, fresh screen-hook info (tracks full UI scene stack accurately)
+    if (HasScreenInfo()) {
+        return IsHudScreen();
+    }
+
+    // 2. Fallback: if world-activity hooks have fired in this session, use live in-world status
+    ULONGLONG now = GetTickCount64();
+    ULONGLONG lastPos = g_lastPosTimeMs.load(std::memory_order_relaxed);
+    ULONGLONG lastSprint = g_lastSprintTimeMs.load(std::memory_order_relaxed);
+    if (lastPos != 0 || lastSprint != 0) {
+        return (lastPos != 0 && now - lastPos <= 3000) ||
+               (lastSprint != 0 && now - lastSprint <= 3000);
+    }
+
+    // 3. During initial startup scan (~1-2s), avoid flashing on the launch splash screen
+    if (!g_scanCompleted.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    // 4. Fail-open: if SDK screen/world hooks could not attach in this environment,
+    //    still show the HUD rather than hiding it permanently.
+    return true;
 }
 
 } // namespace horizon::sdk

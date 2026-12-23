@@ -20,7 +20,12 @@ std::vector<HudModule> g_modules;
 ClientTheme g_theme;
 
 bool g_needsLayoutFit = true;
+bool g_forceSyncWindowPos = false;
 bool g_snapEnabled = true;
+
+// Smooth HUD visibility fade
+float g_hudAlpha = 0.0f;
+float g_tablistAnim = 0.0f;
 
 // Smooth keystroke press fade [W, A, S, D, LMB, RMB, SPACE]
 float g_keyAnim[7]{};
@@ -39,96 +44,71 @@ ImVec2 MeasureText(ImFont* font, float size, const char* text) {
 
 void DrawKeyBox(ImDrawList* dl, const ImVec2& pos, const ImVec2& size, const char* label,
                 const char* subLabel, bool isSpacebar, float anim, float bgAlpha,
-                float rounding, bool showBorder, float uiScale) {
-    // Subtle press inset animation (1.5px inward feel when pressed)
-    float inset = anim * 1.2f * uiScale;
-    ImVec2 pMin(pos.x + inset, pos.y + inset);
-    ImVec2 pMax(pos.x + size.x - inset, pos.y + size.y - inset);
+                float rounding, bool showBorder, float uiScale, float alphaMul) {
+    ImVec2 pMin = pos;
+    ImVec2 pMax(pos.x + size.x, pos.y + size.y);
 
-    // Soft drop shadow
-    if (bgAlpha > 0.08f) {
-        dl->AddRectFilled(
-            ImVec2(pMin.x + 1.0f, pMin.y + 2.5f),
-            ImVec2(pMax.x + 1.0f, pMax.y + 3.5f),
-            IM_COL32(0, 0, 0, static_cast<int>(bgAlpha * 95.0f)), rounding);
-    }
-
-    // Interpolate obsidian glass -> vibrant accent fill
-    ImVec4 baseBg(0.055f, 0.051f, 0.078f, std::clamp(bgAlpha, 0.12f, 0.92f));
-    ImVec4 activeBg = UiTheme::Accent(std::clamp(bgAlpha + 0.25f, 0.72f, 0.96f));
+    // Clean Flarial-style flat matte fill -> crisp accent fill on press (no muddy shadow/inset jitter)
+    ImVec4 baseBg(0.059f, 0.059f, 0.078f, std::clamp(bgAlpha, 0.12f, 0.92f));
+    ImVec4 activeBg = UiTheme::Accent(std::clamp(bgAlpha + 0.26f, 0.78f, 0.96f));
     ImVec4 bg(
         baseBg.x + (activeBg.x - baseBg.x) * anim,
         baseBg.y + (activeBg.y - baseBg.y) * anim,
         baseBg.z + (activeBg.z - baseBg.z) * anim,
-        baseBg.w + (activeBg.w - baseBg.w) * anim);
+        (baseBg.w + (activeBg.w - baseBg.w) * anim) * alphaMul);
 
     dl->AddRectFilled(pMin, pMax, UiTheme::ToU32(bg), rounding);
 
-    // Top subtle glass highlight
-    dl->AddRectFilledMultiColor(
-        ImVec2(pMin.x + 1.0f, pMin.y + 1.0f),
-        ImVec2(pMax.x - 1.0f, pMin.y + (pMax.y - pMin.y) * 0.45f),
-        IM_COL32(255, 255, 255, static_cast<int>(18.0f + 28.0f * anim)),
-        IM_COL32(255, 255, 255, static_cast<int>(18.0f + 28.0f * anim)),
-        IM_COL32(255, 255, 255, 0),
-        IM_COL32(255, 255, 255, 0));
-
-    // Border
+    // Subtle flat hairline border
     if (showBorder || anim > 0.05f) {
         ImVec4 br = anim > 0.05f
-            ? UiTheme::AccentBright(0.45f + 0.50f * anim)
-            : ImVec4(1.0f, 1.0f, 1.0f, 0.14f);
-        dl->AddRect(pMin, pMax, UiTheme::ToU32(br), rounding, 0, 1.0f + 0.6f * anim);
+            ? UiTheme::AccentBright((0.40f + 0.55f * anim) * alphaMul)
+            : ImVec4(1.0f, 1.0f, 1.0f, 0.10f * alphaMul);
+        dl->AddRect(pMin, pMax, UiTheme::ToU32(br), rounding, 0, 1.0f);
     }
 
     bool shadow = g_theme.hudTextShadow;
     ImFont* mainFont = UiTheme::GetHudFont(false);
     ImFont* smallFont = UiTheme::GetHudFont(true);
-    float mainSz = mainFont->FontSize * 0.95f * uiScale;
-    float subSz = smallFont->FontSize * 0.85f * uiScale;
+    float mainSz = mainFont->FontSize * 0.90f * uiScale;
+    float subSz = smallFont->FontSize * 0.80f * uiScale;
 
     if (isSpacebar) {
-        // Sleek Lunar/Flarial horizontal bar for Spacebar
-        float barW = (pMax.x - pMin.x) * 0.48f;
-        float barH = std::max(2.5f, 3.0f * uiScale);
+        float barW = (pMax.x - pMin.x) * 0.44f;
+        float barH = std::max(2.0f, 2.5f * uiScale);
         float cx = (pMin.x + pMax.x) * 0.5f;
         float cy = (pMin.y + pMax.y) * 0.5f;
-        if (shadow) {
-            dl->AddRectFilled(
-                ImVec2(cx - barW * 0.5f + 1.0f, cy - barH * 0.5f + 1.5f),
-                ImVec2(cx + barW * 0.5f + 1.0f, cy + barH * 0.5f + 1.5f),
-                IM_COL32(0, 0, 0, 140), barH * 0.5f);
-        }
         dl->AddRectFilled(
             ImVec2(cx - barW * 0.5f, cy - barH * 0.5f),
             ImVec2(cx + barW * 0.5f, cy + barH * 0.5f),
-            IM_COL32(248, 247, 255, 245), barH * 0.5f);
+            IM_COL32(248, 248, 255, static_cast<int>(245.0f * alphaMul)), barH * 0.5f);
         return;
     }
 
     ImVec2 textSize = MeasureText(mainFont, mainSz, label);
+    ImU32 mainTextCol = UiTheme::ScaleAlpha(IM_COL32(250, 250, 255, 255), alphaMul);
     if (subLabel && subLabel[0] != '\0') {
         ImVec2 subSize = MeasureText(smallFont, subSz, subLabel);
         float totalH = textSize.y + subSize.y * 0.85f;
         float startY = pMin.y + ((pMax.y - pMin.y) - totalH) * 0.5f;
         ImVec2 p1(pMin.x + ((pMax.x - pMin.x) - textSize.x) * 0.5f, startY - 1.0f);
         ImVec2 p2(pMin.x + ((pMax.x - pMin.x) - subSize.x) * 0.5f, startY + textSize.y - 2.0f);
-        UiTheme::DrawShadowText(dl, mainFont, mainSz, p1, IM_COL32(250, 249, 255, 255), label, shadow, 1.4f * uiScale);
-        UiTheme::DrawShadowText(dl, smallFont, subSz, p2,
-                                anim > 0.4f ? IM_COL32(255, 255, 255, 235) : IM_COL32(195, 192, 212, 220),
-                                subLabel, shadow, 1.0f * uiScale);
+        UiTheme::DrawShadowText(dl, mainFont, mainSz, p1, mainTextCol, label, shadow, 1.2f * uiScale);
+        ImU32 subTextCol = UiTheme::ScaleAlpha(
+            anim > 0.4f ? IM_COL32(255, 255, 255, 235) : IM_COL32(190, 190, 210, 220), alphaMul);
+        UiTheme::DrawShadowText(dl, smallFont, subSz, p2, subTextCol, subLabel, shadow, 1.0f * uiScale);
     } else {
         ImVec2 p(pMin.x + ((pMax.x - pMin.x) - textSize.x) * 0.5f,
                  pMin.y + ((pMax.y - pMin.y) - textSize.y) * 0.5f);
-        UiTheme::DrawShadowText(dl, mainFont, mainSz, p, IM_COL32(250, 249, 255, 255), label, shadow, 1.4f * uiScale);
+        UiTheme::DrawShadowText(dl, mainFont, mainSz, p, mainTextCol, label, shadow, 1.2f * uiScale);
     }
 }
 
 void DrawPillHud(ImDrawList* dl, const ImVec2& origin, const ImVec2& size, const HudModule& mod,
-                 bool highlighted, float uiScale) {
+                 bool highlighted, float uiScale, float alphaMul) {
     float r = std::clamp(g_theme.rounding, 0.0f, 14.0f) * uiScale;
     UiTheme::DrawGlassPanel(dl, origin, ImVec2(origin.x + size.x, origin.y + size.y),
-                            r, mod.bgAlpha, mod.showBorder, g_theme.hudAccentBar, 1.0f, highlighted);
+                            r, mod.bgAlpha, mod.showBorder, g_theme.hudAccentBar, alphaMul, highlighted);
 }
 
 ImU32 GetItemTintColor(const std::string& id) {
@@ -236,216 +216,152 @@ void DrawArmorPieceIcon(ImDrawList* dl, int slotIdx, const ImVec2& c, float sz, 
     }
 }
 
-void DrawDurabilityBar(ImDrawList* dl, const ImVec2& pMin, const ImVec2& pMax, float ratio) {
+void DrawDurabilityBar(ImDrawList* dl, const ImVec2& pMin, const ImVec2& pMax, float ratio, float alphaMul) {
     ratio = std::clamp(ratio, 0.0f, 1.0f);
-    dl->AddRectFilled(pMin, pMax, IM_COL32(16, 15, 22, 215), 2.0f);
+    dl->AddRectFilled(pMin, pMax, UiTheme::ScaleAlpha(IM_COL32(16, 15, 22, 215), alphaMul), 2.0f);
     ImU32 fillCol = IM_COL32(72, 230, 128, 255);
     if (ratio < 0.25f) fillCol = IM_COL32(246, 78, 86, 255);
     else if (ratio < 0.55f) fillCol = IM_COL32(248, 198, 68, 255);
     float fillW = (pMax.x - pMin.x) * ratio;
     if (fillW > 1.0f) {
-        dl->AddRectFilled(pMin, ImVec2(pMin.x + fillW, pMax.y), fillCol, 2.0f);
+        dl->AddRectFilled(pMin, ImVec2(pMin.x + fillW, pMax.y), UiTheme::ScaleAlpha(fillCol, alphaMul), 2.0f);
     }
 }
 
-void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highlighted, float uiScale) {
+void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highlighted, float uiScale, float alphaMul) {
     ImFont* mainFont = UiTheme::GetHudFont(false);
     ImFont* smallFont = UiTheme::GetHudFont(true);
-    float mainSz = mainFont->FontSize * uiScale;
-    float labelSz = smallFont->FontSize * 0.96f * uiScale;
+    float mainSz = mainFont->FontSize * 0.94f * uiScale;
+    float labelSz = smallFont->FontSize * 0.92f * uiScale;
     bool shadow = g_theme.hudTextShadow;
-    float shOff = 1.4f * uiScale;
+    float shOff = 1.2f * uiScale;
 
-    float padLeft = (g_theme.hudAccentBar ? 15.0f : 12.0f) * uiScale;
-    float padRight = 13.0f * uiScale;
-    float padY = 8.0f * uiScale;
-    float gap = 8.0f * uiScale;
+    float padLeft = (g_theme.hudAccentBar ? 12.0f : 10.0f) * uiScale;
+    float padRight = 10.0f * uiScale;
+    float padY = 6.0f * uiScale;
+    float gap = 6.5f * uiScale;
 
     ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+    auto sa = [alphaMul](ImU32 c) { return UiTheme::ScaleAlpha(c, alphaMul); };
+    ImU32 imgTint = IM_COL32(255, 255, 255, static_cast<int>(255.0f * alphaMul));
 
     switch (mod.id) {
         case ModuleId::Watermark: {
-            const char* brand = "HORIZON";
-            char tag[32]{};
-            snprintf(tag, sizeof(tag), "%s", stats.backendName);
-
-            float iconD = 18.0f * uiScale;
+            const char* brand = "Horizon";
             ImVec2 bSz = MeasureText(mainFont, mainSz, brand);
-            ImVec2 tSz = MeasureText(smallFont, labelSz, tag);
-            float w = padLeft + iconD + gap * 0.8f + bSz.x + gap + 1.0f + gap + tSz.x + padRight;
-            float h = std::max(bSz.y, iconD) + padY * 2.0f;
+            float w = padLeft + bSz.x + padRight;
+            float h = bSz.y + padY * 2.0f;
 
             ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
 
-            float cx = origin.x + padLeft;
             float cy = origin.y + h * 0.5f;
-            UiTheme::DrawHorizonLogo(dl, ImVec2(cx + iconD * 0.5f, cy), iconD * 0.52f, 1.0f);
-            cx += iconD + gap * 0.8f;
-
-            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(cx, cy - bSz.y * 0.5f),
-                                    IM_COL32(252, 250, 255, 255), brand, shadow, shOff);
-            cx += bSz.x + gap;
-
-            dl->AddLine(ImVec2(cx, origin.y + padY * 1.1f), ImVec2(cx, origin.y + h - padY * 1.1f),
-                        IM_COL32(255, 255, 255, 45), 1.0f);
-            cx += gap;
-
-            UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - tSz.y * 0.5f),
-                                    UiTheme::ToU32(UiTheme::AccentBright(0.95f)), tag, shadow, shOff * 0.8f);
+            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(origin.x + padLeft, cy - bSz.y * 0.5f),
+                                    sa(IM_COL32(248, 248, 250, 255)), brand, shadow, shOff);
             break;
         }
         case ModuleId::FpsCounter: {
-            char val[16]{};
-            snprintf(val, sizeof(val), "%.0f", stats.fps);
-            const char* lbl = "FPS";
-
-            ImVec2 vSz = MeasureText(mainFont, mainSz, val);
-            ImVec2 lSz = MeasureText(smallFont, labelSz, lbl);
-            float w = padLeft + vSz.x + gap * 0.7f + lSz.x + padRight;
-            float h = vSz.y + padY * 2.0f;
-
-            ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
-
-            float cx = origin.x + padLeft;
-            float cy = origin.y + h * 0.5f;
-            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(cx, cy - vSz.y * 0.5f),
-                                    IM_COL32(252, 251, 255, 255), val, shadow, shOff);
-            cx += vSz.x + gap * 0.7f;
-            UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - lSz.y * 0.5f + 1.0f * uiScale),
-                                    UiTheme::ToU32(UiTheme::AccentBright(0.95f)), lbl, shadow, shOff * 0.8f);
-            break;
-        }
-        case ModuleId::CpsCounter: {
             char val[24]{};
-            snprintf(val, sizeof(val), "%d | %d", InputManager::GetLeftCps(), InputManager::GetRightCps());
-            const char* lbl = "CPS";
-
-            ImVec2 vSz = MeasureText(mainFont, mainSz, val);
-            ImVec2 lSz = MeasureText(smallFont, labelSz, lbl);
-            float w = padLeft + vSz.x + gap * 0.7f + lSz.x + padRight;
-            float h = vSz.y + padY * 2.0f;
-
-            ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
-
-            float cx = origin.x + padLeft;
-            float cy = origin.y + h * 0.5f;
-            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(cx, cy - vSz.y * 0.5f),
-                                    IM_COL32(252, 251, 255, 255), val, shadow, shOff);
-            cx += vSz.x + gap * 0.7f;
-            UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - lSz.y * 0.5f + 1.0f * uiScale),
-                                    UiTheme::ToU32(UiTheme::AccentBright(0.95f)), lbl, shadow, shOff * 0.8f);
-            break;
-        }
-        case ModuleId::Clock: {
-            SYSTEMTIME st{};
-            GetLocalTime(&st);
-            char val[24]{};
-            snprintf(val, sizeof(val), "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+            snprintf(val, sizeof(val), "%.0f FPS", stats.fps);
 
             ImVec2 vSz = MeasureText(mainFont, mainSz, val);
             float w = padLeft + vSz.x + padRight;
             float h = vSz.y + padY * 2.0f;
 
             ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
 
             float cy = origin.y + h * 0.5f;
             UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(origin.x + padLeft, cy - vSz.y * 0.5f),
-                                    IM_COL32(252, 251, 255, 255), val, shadow, shOff);
+                                    sa(IM_COL32(248, 248, 250, 255)), val, shadow, shOff);
+            break;
+        }
+        case ModuleId::CpsCounter: {
+            char val[32]{};
+            snprintf(val, sizeof(val), "%d | %d CPS", InputManager::GetLeftCps(), InputManager::GetRightCps());
+
+            ImVec2 vSz = MeasureText(mainFont, mainSz, val);
+            float w = padLeft + vSz.x + padRight;
+            float h = vSz.y + padY * 2.0f;
+
+            ImGui::Dummy(ImVec2(w, h));
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
+
+            float cy = origin.y + h * 0.5f;
+            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(origin.x + padLeft, cy - vSz.y * 0.5f),
+                                    sa(IM_COL32(248, 248, 250, 255)), val, shadow, shOff);
+            break;
+        }
+        case ModuleId::Clock: {
+            SYSTEMTIME st{};
+            GetLocalTime(&st);
+            char val[24]{};
+            snprintf(val, sizeof(val), "%02u:%02u", st.wHour, st.wMinute);
+
+            ImVec2 vSz = MeasureText(mainFont, mainSz, val);
+            float w = padLeft + vSz.x + padRight;
+            float h = vSz.y + padY * 2.0f;
+
+            ImGui::Dummy(ImVec2(w, h));
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
+
+            float cy = origin.y + h * 0.5f;
+            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(origin.x + padLeft, cy - vSz.y * 0.5f),
+                                    sa(IM_COL32(248, 248, 250, 255)), val, shadow, shOff);
             break;
         }
         case ModuleId::Coordinates: {
             auto gs = sdk::GameSdk::GetState();
             char buf[96]{};
-            char spdBuf[32]{};
-            bool hasSpd = false;
             if (gs.hasPosition) {
-                snprintf(buf, sizeof(buf), "%.0f  %.0f  %.0f", gs.posX, gs.posY, gs.posZ);
-                if (gs.speedBps > 0.08f) {
-                    snprintf(spdBuf, sizeof(spdBuf), "%.1f b/s", gs.speedBps);
-                    hasSpd = true;
-                }
+                snprintf(buf, sizeof(buf), "%.0f, %.0f, %.0f", gs.posX, gs.posY, gs.posZ);
             } else {
-                snprintf(buf, sizeof(buf), "%s", gs.inWorld ? "Resolving..." : "In Menu");
+                snprintf(buf, sizeof(buf), "---");
             }
 
-            const char* lbl = "XYZ";
-            ImVec2 lSz = MeasureText(smallFont, labelSz, lbl);
             ImVec2 vSz = MeasureText(mainFont, mainSz, buf);
-            ImVec2 sSz = hasSpd ? MeasureText(smallFont, labelSz, spdBuf) : ImVec2(0.0f, 0.0f);
-
-            float w = padLeft + lSz.x + gap + vSz.x + (hasSpd ? (gap + sSz.x) : 0.0f) + padRight;
+            float w = padLeft + vSz.x + padRight;
             float h = vSz.y + padY * 2.0f;
 
             ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
 
-            float cx = origin.x + padLeft;
             float cy = origin.y + h * 0.5f;
-            UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - lSz.y * 0.5f + 1.0f * uiScale),
-                                    UiTheme::ToU32(UiTheme::AccentBright(0.95f)), lbl, shadow, shOff * 0.8f);
-            cx += lSz.x + gap;
-            ImU32 valCol = gs.hasPosition ? IM_COL32(252, 251, 255, 255) : IM_COL32(165, 162, 182, 220);
-            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(cx, cy - vSz.y * 0.5f),
+            ImU32 valCol = sa(gs.hasPosition ? IM_COL32(248, 248, 250, 255) : IM_COL32(165, 165, 175, 220));
+            UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(origin.x + padLeft, cy - vSz.y * 0.5f),
                                     valCol, buf, shadow, shOff);
-            if (hasSpd) {
-                cx += vSz.x + gap;
-                UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - sSz.y * 0.5f + 1.0f * uiScale),
-                                        IM_COL32(180, 178, 198, 220), spdBuf, shadow, shOff * 0.8f);
-            }
             break;
         }
         case ModuleId::ScreenInfo: {
             auto gs = sdk::GameSdk::GetState();
-            const char* lbl = "SCREEN";
-            ImVec2 lSz = MeasureText(smallFont, labelSz, lbl);
-            ImVec2 vSz = MeasureText(mainFont, mainSz * 0.92f, gs.screenName.c_str());
-            float w = padLeft + lSz.x + gap + vSz.x + padRight;
+            ImVec2 vSz = MeasureText(mainFont, mainSz * 0.90f, gs.screenName.c_str());
+            float w = padLeft + vSz.x + padRight;
             float h = vSz.y + padY * 2.0f;
 
             ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
 
-            float cx = origin.x + padLeft;
             float cy = origin.y + h * 0.5f;
-            UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - lSz.y * 0.5f),
-                                    UiTheme::ToU32(UiTheme::AccentBright(0.95f)), lbl, shadow, shOff * 0.8f);
-            cx += lSz.x + gap;
-            UiTheme::DrawShadowText(dl, mainFont, mainSz * 0.92f, ImVec2(cx, cy - vSz.y * 0.5f),
-                                    IM_COL32(248, 247, 255, 255), gs.screenName.c_str(), shadow, shOff);
+            UiTheme::DrawShadowText(dl, mainFont, mainSz * 0.90f, ImVec2(origin.x + padLeft, cy - vSz.y * 0.5f),
+                                    sa(IM_COL32(245, 245, 250, 255)), gs.screenName.c_str(), shadow, shOff);
             break;
         }
         case ModuleId::ToggleSprint: {
             bool active = mod.autoSprint || InputManager::IsSprintToggled();
-            g_sprintAnim = UiTheme::ExpLerp(g_sprintAnim, active ? 1.0f : 0.0f, 14.0f, ImGui::GetIO().DeltaTime);
-
             const char* text = mod.autoSprint
                 ? "Sprinting (Auto)"
                 : (InputManager::IsSprintToggled() ? "Sprinting (Toggled)" : "Sprint Off");
-            ImVec2 tSz = MeasureText(mainFont, mainSz * 0.90f, text);
-            float dotR = 4.2f * uiScale;
-            float w = padLeft + dotR * 2.0f + gap * 0.9f + tSz.x + padRight;
+            ImVec2 tSz = MeasureText(mainFont, mainSz * 0.88f, text);
+            float w = padLeft + tSz.x + padRight;
             float h = tSz.y + padY * 2.0f;
 
             ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
 
-            float cx = origin.x + padLeft + dotR;
             float cy = origin.y + h * 0.5f;
-            if (g_sprintAnim > 0.05f) {
-                dl->AddCircleFilled(ImVec2(cx, cy), dotR + 3.0f * g_sprintAnim * uiScale,
-                                    UiTheme::ToU32(UiTheme::Accent(0.30f * g_sprintAnim)), 16);
-            }
-            ImU32 dotCol = active ? UiTheme::ToU32(UiTheme::AccentBright(1.0f)) : IM_COL32(120, 116, 138, 200);
-            dl->AddCircleFilled(ImVec2(cx, cy), dotR, dotCol, 16);
-
-            cx += dotR + gap * 0.9f;
-            ImU32 txtCol = active ? IM_COL32(252, 251, 255, 255) : IM_COL32(162, 158, 178, 210);
-            UiTheme::DrawShadowText(dl, mainFont, mainSz * 0.90f, ImVec2(cx, cy - tSz.y * 0.5f),
+            ImU32 txtCol = sa(active ? IM_COL32(248, 248, 250, 255) : IM_COL32(165, 165, 175, 210));
+            UiTheme::DrawShadowText(dl, mainFont, mainSz * 0.88f, ImVec2(origin.x + padLeft, cy - tSz.y * 0.5f),
                                     txtCol, text, shadow, shOff);
             break;
         }
@@ -464,11 +380,11 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                 g_keyAnim[i] = UiTheme::ExpLerp(g_keyAnim[i], down[i] ? 1.0f : 0.0f, 20.0f, dt);
             }
 
-            float key = 48.0f * uiScale;
-            float gapPx = 5.0f * uiScale;
+            float key = 44.0f * uiScale;
+            float gapPx = 4.0f * uiScale;
             float totalW = key * 3.0f + gapPx * 2.0f;
-            float mouseH = 38.0f * uiScale;
-            float spaceH = 26.0f * uiScale;
+            float mouseH = 34.0f * uiScale;
+            float spaceH = 22.0f * uiScale;
             float totalH = key * 2.0f + gapPx + gapPx + mouseH + (mod.showSpacebar ? (gapPx + spaceH) : 0.0f);
 
             ImGui::Dummy(ImVec2(totalW, totalH));
@@ -477,20 +393,20 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
             if (highlighted) {
                 dl->AddRect(ImVec2(origin.x - 4.0f, origin.y - 4.0f),
                             ImVec2(origin.x + totalW + 4.0f, origin.y + totalH + 4.0f),
-                            UiTheme::ToU32(UiTheme::Accent(0.95f)), r + 3.0f, 0, 1.8f);
+                            UiTheme::ToU32(UiTheme::Accent(0.95f * alphaMul)), r + 3.0f, 0, 1.8f);
             }
 
             // Row 1: W
             DrawKeyBox(dl, ImVec2(origin.x + key + gapPx, origin.y), ImVec2(key, key),
-                       "W", nullptr, false, g_keyAnim[0], mod.bgAlpha, r, mod.showBorder, uiScale);
+                       "W", nullptr, false, g_keyAnim[0], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
             // Row 2: A S D
             float y2 = origin.y + key + gapPx;
             DrawKeyBox(dl, ImVec2(origin.x, y2), ImVec2(key, key),
-                       "A", nullptr, false, g_keyAnim[1], mod.bgAlpha, r, mod.showBorder, uiScale);
+                       "A", nullptr, false, g_keyAnim[1], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
             DrawKeyBox(dl, ImVec2(origin.x + key + gapPx, y2), ImVec2(key, key),
-                       "S", nullptr, false, g_keyAnim[2], mod.bgAlpha, r, mod.showBorder, uiScale);
+                       "S", nullptr, false, g_keyAnim[2], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
             DrawKeyBox(dl, ImVec2(origin.x + (key + gapPx) * 2.0f, y2), ImVec2(key, key),
-                       "D", nullptr, false, g_keyAnim[3], mod.bgAlpha, r, mod.showBorder, uiScale);
+                       "D", nullptr, false, g_keyAnim[3], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
 
             // Row 3: LMB / RMB
             float y3 = y2 + key + gapPx;
@@ -503,16 +419,16 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
             }
             DrawKeyBox(dl, ImVec2(origin.x, y3), ImVec2(halfW, mouseH),
                        "LMB", mod.showCpsInKeystrokes ? lBuf : nullptr, false,
-                       g_keyAnim[4], mod.bgAlpha, r, mod.showBorder, uiScale);
+                       g_keyAnim[4], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
             DrawKeyBox(dl, ImVec2(origin.x + halfW + gapPx, y3), ImVec2(halfW, mouseH),
                        "RMB", mod.showCpsInKeystrokes ? rBuf : nullptr, false,
-                       g_keyAnim[5], mod.bgAlpha, r, mod.showBorder, uiScale);
+                       g_keyAnim[5], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
 
             // Row 4: SPACE (sleek bar)
             if (mod.showSpacebar) {
                 float y4 = y3 + mouseH + gapPx;
                 DrawKeyBox(dl, ImVec2(origin.x, y4), ImVec2(totalW, spaceH),
-                           "", nullptr, true, g_keyAnim[6], mod.bgAlpha, r, mod.showBorder, uiScale);
+                           "", nullptr, true, g_keyAnim[6], mod.bgAlpha, r, mod.showBorder, uiScale, alphaMul);
             }
             break;
         }
@@ -521,28 +437,26 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
             int arrows = inv.valid ? inv.totalArrows : 0;
             char val[16]{};
             snprintf(val, sizeof(val), "%d", arrows);
-            const char* lbl = "ARROWS";
 
-            float iconSz = 20.0f * uiScale;
+            float iconSz = 18.0f * uiScale;
             ImVec2 vSz = MeasureText(mainFont, mainSz, val);
-            ImVec2 lSz = MeasureText(smallFont, labelSz, lbl);
-            float w = padLeft + iconSz + gap * 0.7f + vSz.x + gap * 0.7f + lSz.x + padRight;
+            float w = padLeft + iconSz + gap * 0.7f + vSz.x + padRight;
             float h = std::max(vSz.y, iconSz) + padY * 2.0f;
 
             ImGui::Dummy(ImVec2(w, h));
-            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale);
+            DrawPillHud(dl, origin, ImVec2(w, h), mod, highlighted, uiScale, alphaMul);
 
             float cx = origin.x + padLeft;
             float cy = origin.y + h * 0.5f;
             ImTextureID arrTex = ItemIcons::Get("arrow");
             if (arrTex) {
-                ImU32 tint = arrows > 0 ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 130);
+                ImU32 tint = sa(arrows > 0 ? IM_COL32(255, 255, 255, 255) : IM_COL32(255, 255, 255, 130));
                 dl->AddImage(arrTex,
                              ImVec2(cx, cy - iconSz * 0.5f),
                              ImVec2(cx + iconSz, cy + iconSz * 0.5f),
                              ImVec2(0, 0), ImVec2(1, 1), tint);
             } else {
-                ImU32 arrCol = arrows > 0 ? IM_COL32(248, 244, 230, 255) : IM_COL32(142, 138, 160, 200);
+                ImU32 arrCol = sa(arrows > 0 ? IM_COL32(248, 244, 230, 255) : IM_COL32(142, 138, 160, 200));
                 float hr = iconSz * 0.36f;
                 ImVec2 pTail(cx + iconSz * 0.5f - hr, cy + hr);
                 ImVec2 pTip(cx + iconSz * 0.5f + hr, cy - hr);
@@ -552,12 +466,9 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
             }
             cx += iconSz + gap * 0.7f;
 
-            ImU32 valCol = arrows > 0 ? IM_COL32(252, 251, 255, 255) : IM_COL32(165, 162, 182, 215);
+            ImU32 valCol = sa(arrows > 0 ? IM_COL32(248, 248, 250, 255) : IM_COL32(165, 165, 175, 215));
             UiTheme::DrawShadowText(dl, mainFont, mainSz, ImVec2(cx, cy - vSz.y * 0.5f),
                                     valCol, val, shadow, shOff);
-            cx += vSz.x + gap * 0.7f;
-            UiTheme::DrawShadowText(dl, smallFont, labelSz, ImVec2(cx, cy - lSz.y * 0.5f + 1.0f * uiScale),
-                                    UiTheme::ToU32(UiTheme::AccentBright(0.95f)), lbl, shadow, shOff * 0.8f);
             break;
         }
         case ModuleId::ArmorHud: {
@@ -586,9 +497,10 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                 ImTextureID tex = equipped ? ItemIcons::Get(slot.rawId) : nullptr;
                 if (tex) {
                     float hs = iconSz * 0.5f;
-                    dl->AddImage(tex, ImVec2(center.x - hs, center.y - hs), ImVec2(center.x + hs, center.y + hs));
+                    dl->AddImage(tex, ImVec2(center.x - hs, center.y - hs), ImVec2(center.x + hs, center.y + hs),
+                                 ImVec2(0, 0), ImVec2(1, 1), imgTint);
                 } else {
-                    ImU32 col = equipped ? GetItemTintColor(slot.rawId) : IM_COL32(120, 116, 138, 110);
+                    ImU32 col = sa(equipped ? GetItemTintColor(slot.rawId) : IM_COL32(120, 116, 138, 110));
                     DrawArmorPieceIcon(dl, slotIdx, center, iconSz * 0.85f, col);
                 }
             };
@@ -600,7 +512,7 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                 float h = pad * 2.0f + cellH;
                 ImGui::Dummy(ImVec2(w, h));
                 UiTheme::DrawGlassPanel(dl, origin, ImVec2(origin.x + w, origin.y + h),
-                                        r, mod.bgAlpha, mod.showBorder, false, 1.0f, highlighted);
+                                        r, mod.bgAlpha, mod.showBorder, false, alphaMul, highlighted);
 
                 float x = origin.x + pad;
                 for (int i = 0; i < 4; ++i) {
@@ -617,11 +529,11 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                         ImVec2 dSz = MeasureText(smallFont, labelSz * 0.90f, dBuf);
                         UiTheme::DrawShadowText(dl, smallFont, labelSz * 0.90f,
                                                 ImVec2(x + (cellW - dSz.x) * 0.5f, origin.y + pad + 27.0f * uiScale),
-                                                IM_COL32(246, 245, 255, 245), dBuf, shadow, shOff * 0.7f);
+                                                sa(IM_COL32(246, 245, 255, 245)), dBuf, shadow, shOff * 0.7f);
                         DrawDurabilityBar(dl,
                                           ImVec2(x + 4.0f * uiScale, origin.y + pad + cellH - 4.0f * uiScale),
                                           ImVec2(x + cellW - 4.0f * uiScale, origin.y + pad + cellH),
-                                          ratio);
+                                          ratio, alphaMul);
                     }
                     x += cellW + rowGap;
                 }
@@ -631,7 +543,7 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                 float h = pad * 2.0f + rowH * visibleCount + rowGap * (visibleCount - 1);
                 ImGui::Dummy(ImVec2(w, h));
                 UiTheme::DrawGlassPanel(dl, origin, ImVec2(origin.x + w, origin.y + h),
-                                        r, mod.bgAlpha, mod.showBorder, g_theme.hudAccentBar, 1.0f, highlighted);
+                                        r, mod.bgAlpha, mod.showBorder, g_theme.hudAccentBar, alphaMul, highlighted);
 
                 float y = origin.y + pad;
                 float leftX = origin.x + (g_theme.hudAccentBar ? 14.0f : 10.0f) * uiScale;
@@ -650,15 +562,15 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                         else snprintf(dBuf, sizeof(dBuf), "%d", rem);
                         UiTheme::DrawShadowText(dl, smallFont, labelSz,
                                                 ImVec2(textX, y + 1.0f * uiScale),
-                                                IM_COL32(250, 249, 255, 250), dBuf, shadow, shOff * 0.7f);
+                                                sa(IM_COL32(250, 249, 255, 250)), dBuf, shadow, shOff * 0.7f);
                         DrawDurabilityBar(dl,
                                           ImVec2(textX, y + rowH - 6.0f * uiScale),
                                           ImVec2(origin.x + w - 10.0f * uiScale, y + rowH - 2.0f * uiScale),
-                                          ratio);
+                                          ratio, alphaMul);
                     } else if (!equipped) {
                         UiTheme::DrawShadowText(dl, smallFont, labelSz * 0.90f,
                                                 ImVec2(textX, y + (rowH - labelSz * 0.90f) * 0.5f),
-                                                IM_COL32(130, 126, 148, 150), "---", false, 0.0f);
+                                                sa(IM_COL32(130, 126, 148, 150)), "---", false, 0.0f);
                     }
                     y += rowH + rowGap;
                 }
@@ -676,7 +588,7 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
 
             ImGui::Dummy(ImVec2(w, h));
             UiTheme::DrawGlassPanel(dl, origin, ImVec2(origin.x + w, origin.y + h),
-                                    r, mod.bgAlpha, mod.showBorder, false, 1.0f, highlighted);
+                                    r, mod.bgAlpha, mod.showBorder, false, alphaMul, highlighted);
 
             for (int row = 0; row < 3; ++row) {
                 for (int col = 0; col < 9; ++col) {
@@ -685,8 +597,8 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                                 origin.y + pad + row * (slotSz + slotGap));
                     ImVec2 sMax(sMin.x + slotSz, sMin.y + slotSz);
 
-                    dl->AddRectFilled(sMin, sMax, IM_COL32(12, 11, 18, 145), 4.0f * uiScale);
-                    dl->AddRect(sMin, sMax, IM_COL32(255, 255, 255, 22), 4.0f * uiScale, 0, 1.0f);
+                    dl->AddRectFilled(sMin, sMax, sa(IM_COL32(12, 11, 18, 145)), 4.0f * uiScale);
+                    dl->AddRect(sMin, sMax, sa(IM_COL32(255, 255, 255, 22)), 4.0f * uiScale, 0, 1.0f);
 
                     if (inv.valid && !inv.items[idx].empty) {
                         const auto& item = inv.items[idx];
@@ -695,11 +607,12 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                             float inset = 3.0f * uiScale;
                             dl->AddImage(tex,
                                          ImVec2(sMin.x + inset, sMin.y + inset),
-                                         ImVec2(sMax.x - inset, sMax.y - inset));
+                                         ImVec2(sMax.x - inset, sMax.y - inset),
+                                         ImVec2(0, 0), ImVec2(1, 1), imgTint);
                         } else {
                             ImU32 tint = GetItemTintColor(item.rawId);
                             ImVec4 tv = ImGui::ColorConvertU32ToFloat4(tint);
-                            tv.w = 0.24f;
+                            tv.w = 0.24f * alphaMul;
                             dl->AddRectFilled(ImVec2(sMin.x + 1.0f, sMin.y + 1.0f),
                                               ImVec2(sMax.x - 1.0f, sMax.y - 1.0f),
                                               ImGui::ColorConvertFloat4ToU32(tv), 3.5f * uiScale);
@@ -710,7 +623,7 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                             UiTheme::DrawShadowText(dl, smallFont, lblSz,
                                                     ImVec2(sMin.x + (slotSz - tSz.x) * 0.5f,
                                                            sMin.y + (slotSz - tSz.y) * 0.5f - (item.count > 1 ? 2.5f * uiScale : 0.0f)),
-                                                    tint, shortLbl.c_str(), shadow, 1.0f * uiScale);
+                                                    sa(tint), shortLbl.c_str(), shadow, 1.0f * uiScale);
                         }
 
                         if (item.count > 1) {
@@ -721,7 +634,7 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                             UiTheme::DrawShadowText(dl, smallFont, cSzF,
                                                     ImVec2(sMax.x - cSz.x - 2.0f * uiScale,
                                                            sMax.y - cSz.y - 1.0f * uiScale),
-                                                    IM_COL32(255, 255, 255, 255), cBuf, true, 1.2f * uiScale);
+                                                    sa(IM_COL32(255, 255, 255, 255)), cBuf, true, 1.2f * uiScale);
                         }
 
                         if (item.maxDamage > 0 && item.damage > 0) {
@@ -730,7 +643,7 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
                             DrawDurabilityBar(dl,
                                               ImVec2(sMin.x + 3.0f * uiScale, sMax.y - 4.0f * uiScale),
                                               ImVec2(sMax.x - 3.0f * uiScale, sMax.y - 1.5f * uiScale),
-                                              ratio);
+                                              ratio, alphaMul);
                         }
                     }
                 }
@@ -741,7 +654,74 @@ void RenderPillModule(const HudModule& mod, const FrameStats& stats, bool highli
         case ModuleId::Fullbright:
         case ModuleId::Zoom:
         case ModuleId::GuiScale:
+        case ModuleId::TimeChanger:
+        case ModuleId::BlockOutline:
+        case ModuleId::Tablist:
             break;
+    }
+}
+
+void RenderTablistOverlay(const FrameStats& stats) {
+    HudModule* tab = ModuleManager::FindByKey("tablist");
+    bool inGame = !InputManager::IsMenuOpen() &&
+                  !InputManager::IsHudEditMode() &&
+                  sdk::GameSdk::ShouldShowHud();
+    bool tabHeld = tab && tab->enabled && inGame && ((GetAsyncKeyState(VK_TAB) & 0x8000) != 0);
+
+    float dt = ImGui::GetIO().DeltaTime;
+    g_tablistAnim = UiTheme::ExpLerp(g_tablistAnim, tabHeld ? 1.0f : 0.0f, tabHeld ? 22.0f : 26.0f, dt);
+    if (g_tablistAnim < 0.01f) {
+        g_tablistAnim = 0.0f;
+        return;
+    }
+
+    float a = g_tablistAnim;
+    float s = UiTheme::ComputeAutoScale(stats.height);
+    auto players = sdk::GameSdk::GetPlayerList();
+
+    ImFont* hudFont = UiTheme::GetHudFont(false);
+    float rowSz = hudFont->FontSize * 0.88f * s;
+    float rowH = 24.0f * s;
+    float padX = 10.0f * s;
+    float padY = 6.0f * s;
+
+    // Auto-fit width cleanly to longest player name (no bloat, no client branding)
+    float maxNameW = 140.0f * s;
+    for (const auto& pl : players) {
+        ImVec2 nSz = MeasureText(hudFont, rowSz, pl.name.c_str());
+        maxNameW = std::max(maxNameW, nSz.x);
+    }
+    float panelW = std::clamp(maxNameW + padX * 2.0f + 16.0f * s, 180.0f * s, 320.0f * s);
+    int rowCount = std::max(1, static_cast<int>(players.size()));
+    float panelH = padY * 2.0f + rowH * static_cast<float>(rowCount);
+
+    float y = 14.0f * s - (1.0f - a) * 8.0f * s;
+    float x = (static_cast<float>(stats.width) - panelW) * 0.5f;
+    ImVec2 pMin(x, y);
+    ImVec2 pMax(x + panelW, y + panelH);
+    float r = std::clamp(g_theme.rounding, 0.0f, 6.0f) * s;
+
+    ImDrawList* fg = ImGui::GetForegroundDrawList();
+    // Clean minimal Minecraft-style flat translucent dark box
+    fg->AddRectFilled(pMin, pMax, IM_COL32(10, 10, 12, static_cast<int>(185.0f * a)), r);
+
+    float ry = pMin.y + padY;
+    if (players.empty()) {
+        UiTheme::DrawShadowText(fg, hudFont, rowSz,
+                                ImVec2(pMin.x + padX, ry + (rowH - rowSz) * 0.5f),
+                                IM_COL32(180, 180, 185, static_cast<int>(220.0f * a)),
+                                "...", g_theme.hudTextShadow, 1.2f * s);
+    } else {
+        for (const auto& pl : players) {
+            ImVec2 rMin(pMin.x + 4.0f * s, ry + 1.0f * s);
+            ImVec2 rMax(pMax.x - 4.0f * s, ry + rowH - 1.0f * s);
+            fg->AddRectFilled(rMin, rMax, IM_COL32(255, 255, 255, static_cast<int>(14.0f * a)), 2.0f * s);
+            UiTheme::DrawShadowText(fg, hudFont, rowSz,
+                                    ImVec2(pMin.x + padX, ry + (rowH - rowSz) * 0.5f),
+                                    IM_COL32(248, 248, 250, static_cast<int>(255.0f * a)),
+                                    pl.name.c_str(), g_theme.hudTextShadow, 1.2f * s);
+            ry += rowH;
+        }
     }
 }
 
@@ -777,6 +757,12 @@ void ModuleManager::ResetDefaults() {
          "Hold C to smoothly zoom in by lowering FOV", true, 18.0f, 240.0f, 1.0f, 0.62f, true, false},
         {ModuleId::GuiScale, ModuleCategory::Utility, "gui_scale", "GUI Scale",
          "Change Minecraft's HUD & menu GUI scale beyond vanilla limits", false, 18.0f, 280.0f, 1.0f, 0.62f, true, false},
+        {ModuleId::TimeChanger, ModuleCategory::Utility, "time_changer", "Time Changer",
+         "Visually override world time of day (client-side only)", false, 18.0f, 320.0f, 1.0f, 0.62f, true, false},
+        {ModuleId::BlockOutline, ModuleCategory::Utility, "block_outline", "Block Outline",
+         "Customize selected block outline & translucent fill color", false, 18.0f, 360.0f, 1.0f, 0.62f, true, false},
+        {ModuleId::Tablist, ModuleCategory::Hud, "tablist", "Tablist",
+         "Hold TAB in-game to display a clean player list overlay", true, 18.0f, 400.0f, 1.0f, 0.62f, true, false},
         {ModuleId::ArmorHud, ModuleCategory::PvP, "armor_hud", "Armor HUD",
          "Displays equipped armor pieces and live durability", true, 18.0f, 360.0f, 1.0f, 0.62f, true, true},
         {ModuleId::InventoryHud, ModuleCategory::Hud, "inventory_hud", "Inventory HUD",
@@ -854,10 +840,15 @@ void ModuleManager::ApplyDefaultLayout(uint32_t viewportWidth, uint32_t viewport
             case ModuleId::CpsLimiter:
             case ModuleId::Fullbright:
             case ModuleId::Zoom:
+            case ModuleId::GuiScale:
+            case ModuleId::TimeChanger:
+            case ModuleId::BlockOutline:
+            case ModuleId::Tablist:
                 break;
         }
     }
     g_needsLayoutFit = false;
+    g_forceSyncWindowPos = true;
 }
 
 void ModuleManager::SetNeedsLayoutFit(bool needed) {
@@ -892,16 +883,17 @@ void ModuleManager::RenderHudModules(const FrameStats& stats, bool editMode) {
         ApplyDefaultLayout(stats.width, stats.height);
     }
 
-    if (!g_theme.masterHudVisible && !editMode) return;
+    RenderTablistOverlay(stats);
 
-    // Only render HUD modules while actively in-game (hud_screen), unless in HUD Edit Mode
-    if (!editMode) {
-        if (sdk::GameSdk::HasScreenInfo()) {
-            if (!sdk::GameSdk::IsHudScreen()) return;
-        } else {
-            auto gs = sdk::GameSdk::GetState();
-            if (!gs.inWorld) return;
-        }
+    float dt = ImGui::GetIO().DeltaTime;
+    bool shouldShow = editMode || (g_theme.masterHudVisible && sdk::GameSdk::ShouldShowHud());
+
+    float targetAlpha = shouldShow ? 1.0f : 0.0f;
+    float fadeSpeed = (targetAlpha > g_hudAlpha) ? 18.0f : 24.0f;
+    g_hudAlpha = UiTheme::ExpLerp(g_hudAlpha, targetAlpha, fadeSpeed, dt);
+    if (g_hudAlpha < 0.01f) {
+        g_hudAlpha = 0.0f;
+        return;
     }
 
     float baseScale = UiTheme::ComputeAutoScale(stats.height);
@@ -910,6 +902,8 @@ void ModuleManager::RenderHudModules(const FrameStats& stats, bool editMode) {
 
     g_snapGuideX = false;
     g_snapGuideY = false;
+
+    ImGuiCond posCond = (!editMode || g_forceSyncWindowPos) ? ImGuiCond_Always : ImGuiCond_Once;
 
     for (auto& mod : g_modules) {
         if (!mod.enabled) continue;
@@ -924,10 +918,7 @@ void ModuleManager::RenderHudModules(const FrameStats& stats, bool editMode) {
             mod.posY = std::clamp(mod.posY, 0.0f, vpH - 28.0f);
         }
 
-        ImGui::SetNextWindowPos(ImVec2(mod.posX, mod.posY), editMode ? ImGuiCond_Once : ImGuiCond_Always);
-        if (!editMode) {
-            ImGui::SetNextWindowPos(ImVec2(mod.posX, mod.posY), ImGuiCond_Always);
-        }
+        ImGui::SetNextWindowPos(ImVec2(mod.posX, mod.posY), posCond);
 
         ImGuiWindowFlags flags =
             ImGuiWindowFlags_NoDecoration |
@@ -950,7 +941,7 @@ void ModuleManager::RenderHudModules(const FrameStats& stats, bool editMode) {
             bool dragging = editMode && ImGui::IsMouseDragging(0) && ImGui::IsWindowFocused();
             bool highlighted = hovered || dragging;
 
-            RenderPillModule(mod, stats, highlighted, effScale);
+            RenderPillModule(mod, stats, highlighted, effScale, g_hudAlpha);
 
             if (editMode) {
                 ImVec2 cur = ImGui::GetWindowPos();
@@ -1017,6 +1008,8 @@ void ModuleManager::RenderHudModules(const FrameStats& stats, bool editMode) {
         ImGui::End();
         ImGui::PopStyleVar(2);
     }
+
+    g_forceSyncWindowPos = false;
 
     // Draw active magnetic snap guide lines
     if (editMode && (g_snapGuideX || g_snapGuideY)) {

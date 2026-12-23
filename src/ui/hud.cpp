@@ -23,6 +23,7 @@ void Hud::ApplyStyle() {
 void Hud::ToggleVisible() {
     auto& theme = ModuleManager::GetTheme();
     theme.masterHudVisible = !theme.masterHudVisible;
+    ClickGui::ShowToast(theme.masterHudVisible ? "HUD Shown (F8)" : "HUD Hidden (F8)");
 }
 
 bool Hud::IsVisible() {
@@ -50,6 +51,16 @@ void Hud::UpdateAndRender(const FrameStats& stats) {
 
     if (HudModule* gs = ModuleManager::FindByKey("gui_scale")) {
         sdk::GameSdk::UpdateGuiScale(gs->enabled, gs->guiScaleValue, stats.width, stats.height);
+    }
+
+    if (HudModule* tc = ModuleManager::FindByKey("time_changer")) {
+        sdk::GameSdk::UpdateTimeChanger(tc->enabled, tc->timeValue);
+    }
+
+    if (HudModule* bo = ModuleManager::FindByKey("block_outline")) {
+        sdk::GameSdk::UpdateBlockOutline(bo->enabled, bo->outlineColor,
+                                         bo->outlineFill, bo->outlineFillColor,
+                                         bo->outlineRainbow);
     }
 
     ModuleManager::RenderHudModules(stats, InputManager::IsHudEditMode());

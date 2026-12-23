@@ -103,6 +103,17 @@ bool Config::Save() {
             fprintf(f, "armor_show_empty=%d\n", m.armorShowEmpty ? 1 : 0);
         } else if (m.id == ModuleId::GuiScale) {
             fprintf(f, "gui_scale_value=%.2f\n", m.guiScaleValue);
+        } else if (m.id == ModuleId::TimeChanger) {
+            fprintf(f, "time_value=%.1f\n", m.timeValue);
+        } else if (m.id == ModuleId::BlockOutline) {
+            fprintf(f, "outline_color=%.4f,%.4f,%.4f,%.4f\n",
+                    m.outlineColor[0], m.outlineColor[1], m.outlineColor[2], m.outlineColor[3]);
+            fprintf(f, "outline_fill=%d\n", m.outlineFill ? 1 : 0);
+            fprintf(f, "outline_fill_color=%.4f,%.4f,%.4f,%.4f\n",
+                    m.outlineFillColor[0], m.outlineFillColor[1], m.outlineFillColor[2], m.outlineFillColor[3]);
+            fprintf(f, "outline_rainbow=%d\n", m.outlineRainbow ? 1 : 0);
+        } else if (m.id == ModuleId::Tablist) {
+            fprintf(f, "tablist_footer=%d\n", m.tablistShowFooter ? 1 : 0);
         }
         fprintf(f, "\n");
     }
@@ -186,6 +197,18 @@ bool Config::Load() {
             else if (k == "armor_show_percent") m->armorShowPercent = (std::atoi(v.c_str()) != 0);
             else if (k == "armor_show_empty") m->armorShowEmpty = (std::atoi(v.c_str()) != 0);
             else if (k == "gui_scale_value") m->guiScaleValue = std::strtof(v.c_str(), nullptr);
+            else if (k == "time_value") m->timeValue = std::strtof(v.c_str(), nullptr);
+            else if (k == "outline_color") {
+                sscanf_s(v.c_str(), "%f,%f,%f,%f",
+                         &m->outlineColor[0], &m->outlineColor[1],
+                         &m->outlineColor[2], &m->outlineColor[3]);
+            } else if (k == "outline_fill") m->outlineFill = (std::atoi(v.c_str()) != 0);
+            else if (k == "outline_fill_color") {
+                sscanf_s(v.c_str(), "%f,%f,%f,%f",
+                         &m->outlineFillColor[0], &m->outlineFillColor[1],
+                         &m->outlineFillColor[2], &m->outlineFillColor[3]);
+            } else if (k == "outline_rainbow") m->outlineRainbow = (std::atoi(v.c_str()) != 0);
+            else if (k == "tablist_footer") m->tablistShowFooter = (std::atoi(v.c_str()) != 0);
         }
     }
 

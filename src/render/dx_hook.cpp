@@ -40,6 +40,8 @@ using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT,
 using ResizeBuffers1Fn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain3*, UINT, UINT, UINT, DXGI_FORMAT, UINT, const UINT*, IUnknown* const*);
 using ExecuteCommandListsFn = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
+using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
 using CreateSwapChainForHwndFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
@@ -55,6 +57,7 @@ Present1Fn g_origPresent1 = nullptr;
 ResizeBuffersFn g_origResizeBuffers = nullptr;
 ResizeBuffers1Fn g_origResizeBuffers1 = nullptr;
 ExecuteCommandListsFn g_origExecuteCommandLists = nullptr;
+CreateSwapChainFn g_origCreateSwapChain = nullptr;
 CreateSwapChainForHwndFn g_origCreateSwapChainForHwnd = nullptr;
 CreateSwapChainForCoreWindowFn g_origCreateSwapChainForCoreWindow = nullptr;
 CreateSwapChainForCompositionFn g_origCreateSwapChainForComposition = nullptr;
@@ -77,10 +80,14 @@ struct ScopedInternalDx12 {
 };
 
 // Command queue capture state (supports both CreateSwapChain* exact capture and ExecuteCommandLists fallback)
+struct ObservedQueue {
+    ComPtr<ID3D12CommandQueue> queue;
+    uint64_t execCount = 0;
+};
 std::mutex g_queueCaptureMutex;
 std::atomic<bool> g_captureQueuesActive{true};
 std::unordered_map<IDXGISwapChain*, ComPtr<ID3D12CommandQueue>> g_swapChainQueueMap;
-std::unordered_map<ID3D12Device*, ID3D12CommandQueue*> g_deviceLatestDirectQueue;
+std::unordered_map<ID3D12Device*, std::vector<ObservedQueue>> g_deviceDirectQueues;
 
 // Frame timing
 LARGE_INTEGER g_qpcFreq{};
@@ -195,13 +202,23 @@ ComPtr<ID3D12CommandQueue> ResolveDx12QueueForSwapChain(IDXGISwapChain* swapChai
         }
     }
 
-    // 2. Fallback: latest DIRECT command queue observed for this exact ID3D12Device in ExecuteCommandLists
-    auto devIt = g_deviceLatestDirectQueue.find(device);
-    if (devIt != g_deviceLatestDirectQueue.end() && devIt->second) {
-        ComPtr<ID3D12CommandQueue> q = devIt->second;
-        ComPtr<ID3D12Device> qDev;
-        if (SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&qDev))) && qDev.Get() == device) {
-            return q;
+    // 2. Fallback: most active DIRECT command queue observed for this exact ID3D12Device in ExecuteCommandLists
+    auto devIt = g_deviceDirectQueues.find(device);
+    if (devIt != g_deviceDirectQueues.end()) {
+        ComPtr<ID3D12CommandQueue> bestQueue;
+        uint64_t bestCount = 0;
+        for (const auto& entry : devIt->second) {
+            if (!entry.queue) continue;
+            ComPtr<ID3D12Device> qDev;
+            if (SUCCEEDED(entry.queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev.Get() == device) {
+                if (!bestQueue || entry.execCount > bestCount) {
+                    bestQueue = entry.queue;
+                    bestCount = entry.execCount;
+                }
+            }
+        }
+        if (bestQueue) {
+            return bestQueue;
         }
     }
 
@@ -211,7 +228,31 @@ ComPtr<ID3D12CommandQueue> ResolveDx12QueueForSwapChain(IDXGISwapChain* swapChai
 void ClearCapturedQueues() {
     std::lock_guard<std::mutex> lock(g_queueCaptureMutex);
     g_swapChainQueueMap.clear();
-    g_deviceLatestDirectQueue.clear();
+    g_deviceDirectQueues.clear();
+}
+
+bool GetSwapChainDimensions(IDXGISwapChain* swapChain, uint32_t& outW, uint32_t& outH) {
+    outW = 0;
+    outH = 0;
+    if (!swapChain) return false;
+
+    ComPtr<IDXGISwapChain1> sc1;
+    if (SUCCEEDED(swapChain->QueryInterface(IID_PPV_ARGS(&sc1))) && sc1) {
+        DXGI_SWAP_CHAIN_DESC1 desc1{};
+        if (SUCCEEDED(sc1->GetDesc1(&desc1)) && desc1.Width > 0 && desc1.Height > 0) {
+            outW = desc1.Width;
+            outH = desc1.Height;
+            return true;
+        }
+    }
+
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (SUCCEEDED(swapChain->GetDesc(&desc)) && desc.BufferDesc.Width > 0 && desc.BufferDesc.Height > 0) {
+        outW = desc.BufferDesc.Width;
+        outH = desc.BufferDesc.Height;
+        return true;
+    }
+    return false;
 }
 
 // ---------- DX11 ----------
@@ -291,6 +332,12 @@ bool InitDx11(IDXGISwapChain* swapChain, ComPtr<ID3D11Device> device) {
 }
 
 void RenderDx11(IDXGISwapChain* swapChain, float dt) {
+    uint32_t curW = 0, curH = 0;
+    if (GetSwapChainDimensions(swapChain, curW, curH) &&
+        (curW != g_width || curH != g_height)) {
+        g_d3d11Rtv.Reset();
+    }
+
     if (!g_d3d11Rtv) {
         if (!CreateDx11RenderTarget(swapChain)) return;
     }
@@ -313,9 +360,22 @@ void RenderDx11(IDXGISwapChain* swapChain, float dt) {
 
     ImGui::Render();
 
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (!drawData || drawData->CmdListsCount == 0) {
+        return;
+    }
+
+    // Preserve and restore currently bound render targets so we don't disturb the game's pipeline state
+    ComPtr<ID3D11RenderTargetView> prevRtv;
+    ComPtr<ID3D11DepthStencilView> prevDsv;
+    g_d3d11Context->OMGetRenderTargets(1, &prevRtv, &prevDsv);
+
     ID3D11RenderTargetView* rtv = g_d3d11Rtv.Get();
     g_d3d11Context->OMSetRenderTargets(1, &rtv, nullptr);
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+    ImGui_ImplDX11_RenderDrawData(drawData);
+
+    ID3D11RenderTargetView* restoreRtv = prevRtv.Get();
+    g_d3d11Context->OMSetRenderTargets(1, &restoreRtv, prevDsv.Get());
 }
 
 // ---------- DX12 ----------
@@ -627,6 +687,12 @@ void RenderDx12(IDXGISwapChain* swapChain, float dt) {
     ComPtr<IDXGISwapChain3> swapChain3;
     if (FAILED(swapChain->QueryInterface(IID_PPV_ARGS(&swapChain3))) || !swapChain3) return;
 
+    uint32_t curW = 0, curH = 0;
+    if (g_dx12TargetsValid && GetSwapChainDimensions(swapChain, curW, curH) &&
+        (curW != g_width || curH != g_height)) {
+        ReleaseDx12Targets();
+    }
+
     if (!g_dx12TargetsValid) {
         if (!CreateDx12Targets(swapChain3.Get())) return;
         if (!EnsureDx12ImGuiBackend()) return;
@@ -728,13 +794,24 @@ void OnPresentCommon(IDXGISwapChain* swapChain) {
     std::lock_guard<std::mutex> lock(g_renderMutex);
     float dt = UpdateDeltaAndFps();
 
-    // If the previously active swap chain has gone silent (e.g. game recreated swap chain),
-    // allow seamless re-initialization on the new swap chain.
+    uint32_t scW = 0, scH = 0;
+    bool hasDims = GetSwapChainDimensions(swapChain, scW, scH);
+
+    // Ignore tiny auxiliary swap chains (e.g. UWP XAML/WebView sub-surfaces) when picking a backend
+    if (g_backend == BackendType::None && hasDims && (scW < 200 || scH < 150)) {
+        return;
+    }
+
+    // If the previously active swap chain has gone silent, or a significantly larger main swap chain
+    // appears (e.g. game transitioned from a small auxiliary surface to the main viewport), re-init.
     if (g_backend != BackendType::None && swapChain != g_activeSwapChain) {
         ULONGLONG now = GetTickCount64();
-        if (now - g_lastActivePresentMs > 1500) {
-            Logger::Info("Active swap chain changed (%p -> %p); re-initializing backend",
-                         g_activeSwapChain, swapChain);
+        uint64_t curArea = static_cast<uint64_t>(g_width) * static_cast<uint64_t>(g_height);
+        uint64_t newArea = hasDims ? (static_cast<uint64_t>(scW) * static_cast<uint64_t>(scH)) : 0;
+        bool significantlyLarger = hasDims && (scW >= 320 && scH >= 200) && (newArea > curArea + (curArea / 4));
+        if ((now - g_lastActivePresentMs > 1500) || significantlyLarger) {
+            Logger::Info("Active swap chain changed (%p %ux%u -> %p %ux%u); re-initializing backend",
+                         g_activeSwapChain, g_width, g_height, swapChain, scW, scH);
             ResetBackendForReinit();
         } else {
             return;
@@ -837,15 +914,32 @@ void STDMETHODCALLTYPE DetourExecuteCommandLists(
             ComPtr<ID3D12Device> dev;
             if (SUCCEEDED(pQueue->GetDevice(IID_PPV_ARGS(&dev))) && dev) {
                 std::lock_guard<std::mutex> lock(g_queueCaptureMutex);
-                auto& slot = g_deviceLatestDirectQueue[dev.Get()];
-                if (slot != pQueue) {
-                    slot = pQueue;
+                auto& list = g_deviceDirectQueues[dev.Get()];
+                bool found = false;
+                for (auto& entry : list) {
+                    if (entry.queue.Get() == pQueue) {
+                        ++entry.execCount;
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found && list.size() < 8) {
+                    list.push_back({pQueue, 1});
                     Logger::Info("Observed DX12 direct command queue: %p (dev=%p)", pQueue, dev.Get());
                 }
             }
         }
     }
     g_origExecuteCommandLists(pQueue, NumCommandLists, ppCommandLists);
+}
+
+HRESULT STDMETHODCALLTYPE DetourCreateSwapChain(
+    IDXGIFactory* pFactory, IUnknown* pDevice, DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) {
+    HRESULT hr = g_origCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
+    if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain && g_internalDx12Depth == 0) {
+        RecordSwapChainQueue(*ppSwapChain, pDevice);
+    }
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE DetourCreateSwapChainForHwnd(
@@ -915,6 +1009,7 @@ struct ResolvedVtables {
     void* present1 = nullptr;
     void* resizeBuffers1 = nullptr;
     void* execCmdLists = nullptr;
+    void* createSc = nullptr;
     void* createScForHwnd = nullptr;
     void* createScForCoreWindow = nullptr;
     void* createScForComposition = nullptr;
@@ -954,6 +1049,7 @@ bool ResolveVtables(ResolvedVtables& out) {
         ComPtr<IDXGIFactory2> factory2;
         if (SUCCEEDED(factory.As(&factory2)) && factory2) {
             void** fVtable = *reinterpret_cast<void***>(factory2.Get());
+            out.createSc = fVtable[10];               // IDXGIFactory::CreateSwapChain
             out.createScForHwnd = fVtable[15];        // IDXGIFactory2::CreateSwapChainForHwnd
             out.createScForCoreWindow = fVtable[16];  // IDXGIFactory2::CreateSwapChainForCoreWindow
             out.createScForComposition = fVtable[24]; // IDXGIFactory2::CreateSwapChainForComposition
@@ -988,28 +1084,35 @@ bool ResolveVtables(ResolvedVtables& out) {
         }
     }
 
-    // Fallback: DX11 dummy (keeps execCmdLists & IDXGIFactory2 vtables if already resolved above)
-    DXGI_SWAP_CHAIN_DESC scDesc{};
-    scDesc.BufferCount = 2;
-    scDesc.BufferDesc.Width = 100;
-    scDesc.BufferDesc.Height = 100;
-    scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.OutputWindow = dummy.hwnd;
-    scDesc.SampleDesc.Count = 1;
-    scDesc.Windowed = TRUE;
-    scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    // Fallback: DX11 dummy (tries hardware then WARP; keeps execCmdLists & IDXGIFactory2 vtables if already resolved)
+    const D3D_DRIVER_TYPE driverTypes[] = {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+    const DXGI_SWAP_EFFECT swapEffects[] = {DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_DISCARD};
+    for (D3D_DRIVER_TYPE dt : driverTypes) {
+        for (DXGI_SWAP_EFFECT se : swapEffects) {
+            DXGI_SWAP_CHAIN_DESC scDesc{};
+            scDesc.BufferCount = (se == DXGI_SWAP_EFFECT_FLIP_DISCARD) ? 2 : 1;
+            scDesc.BufferDesc.Width = 100;
+            scDesc.BufferDesc.Height = 100;
+            scDesc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            scDesc.OutputWindow = dummy.hwnd;
+            scDesc.SampleDesc.Count = 1;
+            scDesc.Windowed = TRUE;
+            scDesc.SwapEffect = se;
 
-    ComPtr<IDXGISwapChain> swapChain;
-    ComPtr<ID3D11Device> dev11;
-    ComPtr<ID3D11DeviceContext> ctx11;
-    D3D_FEATURE_LEVEL fl{};
-    if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-            D3D11_SDK_VERSION, &scDesc, &swapChain, &dev11, &fl, &ctx11)) && swapChain) {
-        CaptureSwapChainVtables(swapChain.Get(), out);
-        Logger::Info("Resolved vtables via DX11 dummy device");
-        return true;
+            ComPtr<IDXGISwapChain> swapChain;
+            ComPtr<ID3D11Device> dev11;
+            ComPtr<ID3D11DeviceContext> ctx11;
+            D3D_FEATURE_LEVEL fl{};
+            if (SUCCEEDED(D3D11CreateDeviceAndSwapChain(
+                    nullptr, dt, nullptr, 0, nullptr, 0,
+                    D3D11_SDK_VERSION, &scDesc, &swapChain, &dev11, &fl, &ctx11)) && swapChain) {
+                CaptureSwapChainVtables(swapChain.Get(), out);
+                Logger::Info("Resolved vtables via DX11 dummy device (driver=%d, swapEffect=%d)",
+                             static_cast<int>(dt), static_cast<int>(se));
+                return true;
+            }
+        }
     }
 
     Logger::Error("Failed to resolve DXGI vtables");
@@ -1049,6 +1152,12 @@ bool DxHook::Initialize() {
         HookManager::CreateAndEnable(
             vt.execCmdLists, reinterpret_cast<void*>(&DetourExecuteCommandLists),
             reinterpret_cast<void**>(&g_origExecuteCommandLists), "ID3D12CommandQueue::ExecuteCommandLists");
+    }
+
+    if (vt.createSc) {
+        HookManager::CreateAndEnable(
+            vt.createSc, reinterpret_cast<void*>(&DetourCreateSwapChain),
+            reinterpret_cast<void**>(&g_origCreateSwapChain), "IDXGIFactory::CreateSwapChain");
     }
 
     if (vt.createScForCoreWindow) {

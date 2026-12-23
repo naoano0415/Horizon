@@ -90,19 +90,22 @@ std::vector<uintptr_t> FindAsciiStrings(const ModuleRange& range, const char* ne
     size_t needleLen = std::strlen(needle);
     if (needleLen == 0) return results;
 
+    const unsigned char firstByte = static_cast<unsigned char>(needle[0]);
     auto regions = QueryModuleRegions(range);
     for (const auto& reg : regions) {
         if (reg.size <= needleLen + 1) continue;
         const auto* data = reinterpret_cast<const uint8_t*>(reg.base);
-        // Check readable memory safely per-region
         size_t limit = reg.size - needleLen - 1;
-        for (size_t i = 0; i <= limit; ++i) {
-            if (data[i] == static_cast<uint8_t>(needle[0]) &&
-                data[i + needleLen] == 0 &&
-                std::memcmp(data + i, needle, needleLen) == 0) {
+        size_t pos = 0;
+        while (pos <= limit) {
+            const void* hit = std::memchr(data + pos, firstByte, (limit - pos) + 1);
+            if (!hit) break;
+            size_t idx = static_cast<size_t>(static_cast<const uint8_t*>(hit) - data);
+            if (data[idx + needleLen] == 0 && std::memcmp(data + idx, needle, needleLen) == 0) {
                 // Allow both standalone and MSVC tail-merged strings (e.g. "hud_screen" inside "hud.hud_screen")
-                results.push_back(reg.base + i);
+                results.push_back(reg.base + idx);
             }
+            pos = idx + 1;
         }
     }
     return results;
@@ -116,11 +119,15 @@ std::vector<uintptr_t> FindRipLeaXrefs(const ModuleRange& range, uintptr_t targe
     for (const auto& reg : regions) {
         if (!IsExecutableProtect(reg.protect) || reg.size < 7) continue;
         const auto* code = reinterpret_cast<const uint8_t*>(reg.base);
-        size_t limit = reg.size - 7;
-        for (size_t i = 0; i <= limit; ++i) {
-            // Match 48 8D [ModRM: mod=00, rm=101] disp32  or  4C 8D [ModRM: mod=00, rm=101] disp32
+        size_t limit = reg.size - 6; // position of 0x8D byte (must have 1 byte before and 5 bytes after)
+        size_t pos = 1;
+        while (pos <= limit) {
+            const void* hit = std::memchr(code + pos, 0x8D, (limit - pos) + 1);
+            if (!hit) break;
+            size_t leaIdx = static_cast<size_t>(static_cast<const uint8_t*>(hit) - code);
+            size_t i = leaIdx - 1;
             uint8_t rex = code[i];
-            if ((rex == 0x48 || rex == 0x4C) && code[i + 1] == 0x8D && ((code[i + 2] & 0xC7) == 0x05)) {
+            if ((rex == 0x48 || rex == 0x4C) && ((code[i + 2] & 0xC7) == 0x05)) {
                 int32_t disp = 0;
                 std::memcpy(&disp, code + i + 3, sizeof(disp));
                 uintptr_t resolved = reg.base + i + 7 + static_cast<intptr_t>(disp);
@@ -128,6 +135,7 @@ std::vector<uintptr_t> FindRipLeaXrefs(const ModuleRange& range, uintptr_t targe
                     xrefs.push_back(reg.base + i);
                 }
             }
+            pos = leaIdx + 1;
         }
     }
     return xrefs;
@@ -307,19 +315,36 @@ uintptr_t FindPattern(const ModuleRange& range, const char* pattern) {
 
     auto regions = QueryModuleRegions(range);
     size_t patLen = bytes.size();
+    size_t anchorOffset = 0;
+    while (anchorOffset < patLen && bytes[anchorOffset] == -1) {
+        ++anchorOffset;
+    }
+
     for (const auto& reg : regions) {
         if (!IsExecutableProtect(reg.protect) || reg.size < patLen) continue;
         const auto* data = reinterpret_cast<const uint8_t*>(reg.base);
         size_t limit = reg.size - patLen;
-        for (size_t i = 0; i <= limit; ++i) {
-            bool match = true;
-            for (size_t j = 0; j < patLen; ++j) {
-                if (bytes[j] != -1 && data[i + j] != static_cast<uint8_t>(bytes[j])) {
-                    match = false;
-                    break;
+        if (anchorOffset < patLen) {
+            int anchorByte = bytes[anchorOffset];
+            size_t pos = anchorOffset;
+            size_t maxAnchor = limit + anchorOffset;
+            while (pos <= maxAnchor) {
+                const void* hit = std::memchr(data + pos, anchorByte, (maxAnchor - pos) + 1);
+                if (!hit) break;
+                size_t hitIdx = static_cast<size_t>(static_cast<const uint8_t*>(hit) - data);
+                size_t startIdx = hitIdx - anchorOffset;
+                bool match = true;
+                for (size_t j = 0; j < patLen; ++j) {
+                    if (bytes[j] != -1 && data[startIdx + j] != static_cast<uint8_t>(bytes[j])) {
+                        match = false;
+                        break;
+                    }
                 }
+                if (match) return reg.base + startIdx;
+                pos = hitIdx + 1;
             }
-            if (match) return reg.base + i;
+        } else {
+            return reg.base;
         }
     }
     return 0;

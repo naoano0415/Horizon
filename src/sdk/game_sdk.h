@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace horizon::sdk {
 
@@ -19,6 +20,11 @@ struct InventorySnapshot {
     std::array<ItemSlotInfo, 36> items{};   // 0..8 hotbar, 9..35 main inventory
     std::array<ItemSlotInfo, 4> armor{};    // 0=helmet, 1=chest, 2=legs, 3=boots
     int32_t totalArrows = 0;
+};
+
+struct PlayerListEntryInfo {
+    std::string name;
+    bool isLocal = false;
 };
 
 struct GameState {
@@ -48,6 +54,8 @@ struct GameState {
     float currentGuiScale = 0.0f;
     uintptr_t invHookAddr = 0;
     uintptr_t armorHookAddr = 0;
+    uintptr_t timeHookAddr = 0;
+    uintptr_t outlineHookAddr = 0;
     uint32_t invHookCalls = 0;
     uintptr_t lastPlayerAddr = 0;
     uint32_t getPosCalls = 0;
@@ -65,9 +73,10 @@ public:
     static void Shutdown();
     static GameState GetState();
 
-    // Fast lock-free screen queries for input thread
+    // Fast lock-free screen queries for input & render threads
     static bool HasScreenInfo();
     static bool IsHudScreen();
+    static bool ShouldShowHud();
 
     // Fullbright control (writes FloatOption::mValue for gfx_gamma)
     static void UpdateFullbright(bool enabled, float targetGamma);
@@ -80,6 +89,17 @@ public:
 
     // Live player inventory & armor snapshot for Armor HUD, Inventory HUD, Arrow Counter
     static InventorySnapshot GetInventory();
+
+    // Time Changer (visual-only OverworldDimension::getTimeOfDay override)
+    static void UpdateTimeChanger(bool enabled, float timeTicks);
+
+    // Block Outline (native RenderDragon selection box color + optional fill overlay)
+    static void UpdateBlockOutline(bool enabled, const float lineColor[4],
+                                   bool fillEnabled, const float fillColor[4],
+                                   bool rainbow);
+
+    // Tablist (players in current world)
+    static std::vector<PlayerListEntryInfo> GetPlayerList();
 };
 
 } // namespace horizon::sdk
