@@ -36,9 +36,13 @@ std::string g_toastText;
 float g_toastTimer = 0.0f;
 float g_toastAnim = 0.0f;
 
-void ShowToast(const char* msg) {
+void ShowToastInternal(const char* msg) {
     g_toastText = msg ? msg : "";
     g_toastTimer = 2.6f;
+}
+
+void ShowToast(const char* msg) {
+    ShowToastInternal(msg);
 }
 
 bool ContainsCaseInsensitive(const std::string& haystack, const char* needle) {
@@ -95,10 +99,8 @@ void RenderToast(const FrameStats& stats) {
     ImVec2 pMin(cx - w * 0.5f, y);
     ImVec2 pMax(cx + w * 0.5f, y + h);
 
-    fg->AddRectFilled(ImVec2(pMin.x + 1.0f, pMin.y + 4.0f), ImVec2(pMax.x + 1.0f, pMax.y + 5.0f),
-                      IM_COL32(0, 0, 0, static_cast<int>(115.0f * g_toastAnim)), 12.0f);
-    fg->AddRectFilled(pMin, pMax, IM_COL32(18, 16, 25, static_cast<int>(242.0f * g_toastAnim)), 12.0f);
-    fg->AddRect(pMin, pMax, UiTheme::ToU32(UiTheme::Accent(0.75f * g_toastAnim)), 12.0f, 0, 1.2f);
+    fg->AddRectFilled(pMin, pMax, IM_COL32(20, 20, 27, static_cast<int>(246.0f * g_toastAnim)), 8.0f);
+    fg->AddRect(pMin, pMax, UiTheme::ToU32(UiTheme::Accent(0.80f * g_toastAnim)), 8.0f, 0, 1.2f);
 
     // Accent dot
     fg->AddCircleFilled(ImVec2(pMin.x + 18.0f, y + h * 0.5f), 4.5f,
@@ -121,18 +123,19 @@ void RenderHudEditOverlay(const FrameStats& stats) {
     bg->AddLine(ImVec2(vp.x * 0.5f, 0.0f), ImVec2(vp.x * 0.5f, vp.y), axisCol, 1.0f);
     bg->AddLine(ImVec2(0.0f, vp.y * 0.5f), ImVec2(vp.x, vp.y * 0.5f), axisCol, 1.0f);
 
-    // Floating top pill toolbar
-    float slideY = 20.0f - (1.0f - g_editAnim) * 18.0f;
+    // Floating flat top pill toolbar
+    float slideY = 18.0f - (1.0f - g_editAnim) * 14.0f;
     ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, slideY), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
     ImGuiWindowFlags flags =
         ImGuiWindowFlags_NoDecoration |
         ImGuiWindowFlags_AlwaysAutoResize |
         ImGuiWindowFlags_NoSavedSettings;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 12.0f));
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.065f, 0.060f, 0.088f, 0.94f * g_editAnim));
-    ImGui::PushStyleColor(ImGuiCol_Border, UiTheme::Accent(0.70f * g_editAnim));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_editAnim);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 10.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.075f, 0.075f, 0.100f, 0.96f));
+    ImGui::PushStyleColor(ImGuiCol_Border, UiTheme::Accent(0.70f));
 
     if (ImGui::Begin("##HorizonHudEditBar", nullptr, flags)) {
         const auto& f = UiTheme::Fonts();
@@ -163,7 +166,7 @@ void RenderHudEditOverlay(const FrameStats& stats) {
     ImGui::End();
 
     ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(2);
+    ImGui::PopStyleVar(3);
 }
 
 void RenderModuleSettings(HudModule* mod, float alpha) {
@@ -325,6 +328,43 @@ void RenderModuleSettings(HudModule* mod, float alpha) {
         } else {
             ImGui::TextDisabled("Live GuiData: Resolving... (or click Re-scan SDK)");
         }
+    } else if (mod->id == ModuleId::TimeChanger) {
+        UiTheme::SliderFloat("World Time (Ticks)", &mod->timeValue, 0.0f, 24000.0f, "%.0f", alpha);
+        ImGui::TextDisabled("Time Presets (Visual only, does not affect server time)");
+        static const float kTimePresets[] = {0.0f, 6000.0f, 12000.0f, 18000.0f};
+        static const char* kTimeLabels[] = {"Sunrise", "Noon", "Sunset", "Midnight"};
+        int curIdx = -1;
+        for (int i = 0; i < 4; ++i) {
+            if (std::fabs(mod->timeValue - kTimePresets[i]) < 250.0f) {
+                curIdx = i;
+                break;
+            }
+        }
+        int seg = curIdx >= 0 ? curIdx : 0;
+        if (UiTheme::SegmentedControl("##time_presets", &seg, kTimeLabels, 4, alpha)) {
+            mod->timeValue = kTimePresets[seg];
+        }
+    } else if (mod->id == ModuleId::BlockOutline) {
+        UiTheme::SettingToggleRow("Rainbow / Chroma", "Smoothly cycle outline & fill colors through RGB spectrum",
+                                  &mod->outlineRainbow, alpha);
+        if (!mod->outlineRainbow) {
+            ImGui::ColorEdit4("Outline Line Color", mod->outlineColor);
+        } else {
+            UiTheme::SliderFloat("Outline Line Opacity", &mod->outlineColor[3], 0.10f, 1.00f, "%.2f", alpha);
+        }
+        UiTheme::SettingToggleRow("Block Fill Overlay", "Render translucent colored fill over the selected block",
+                                  &mod->outlineFill, alpha);
+        if (mod->outlineFill) {
+            if (!mod->outlineRainbow) {
+                ImGui::ColorEdit4("Fill Overlay Color", mod->outlineFillColor);
+            } else {
+                UiTheme::SliderFloat("Fill Overlay Opacity", &mod->outlineFillColor[3], 0.05f, 0.85f, "%.2f", alpha);
+            }
+        }
+    } else if (mod->id == ModuleId::Tablist) {
+        UiTheme::SettingToggleRow("Show Info Footer", "Display FPS, coordinates, and backend in the Tablist footer",
+                                  &mod->tablistShowFooter, alpha);
+        ImGui::TextDisabled("Hold TAB while in-game to view the player list.");
     }
 
     ImGui::Dummy(ImVec2(1.0f, 6.0f));
@@ -345,8 +385,36 @@ void RenderModulesTab(float alpha) {
         g_selectedModuleKey.clear();
     }
 
-    // Search + Category Filter Row
+    // Warn clearly if Master HUD (F8) is turned OFF so user isn't confused why HUD isn't showing
+    auto& theme = ModuleManager::GetTheme();
     float availW = ImGui::GetContentRegionAvail().x;
+    if (!theme.masterHudVisible) {
+        ImVec2 bp = ImGui::GetCursorScreenPos();
+        float bannerH = 44.0f;
+        ImVec2 bpMax(bp.x + availW, bp.y + bannerH);
+        ImDrawList* bdl = ImGui::GetWindowDrawList();
+        bdl->AddRectFilled(bp, bpMax, IM_COL32(58, 28, 34, static_cast<int>(230.0f * alpha)), 10.0f);
+        bdl->AddRect(bp, bpMax, UiTheme::ToU32(UiTheme::Accent(0.85f * alpha)), 10.0f, 0, 1.4f);
+
+        const auto& bf = UiTheme::Fonts();
+        bdl->AddText(bf.bold, bf.bold->FontSize * 0.90f,
+                     ImVec2(bp.x + 14.0f, bp.y + (bannerH - bf.bold->FontSize * 0.90f) * 0.5f),
+                     IM_COL32(255, 232, 236, static_cast<int>(255.0f * alpha)),
+                     "Master HUD is OFF (F8) - HUD overlays are hidden");
+
+        float btnW = 112.0f;
+        float btnH = 28.0f;
+        ImGui::SetCursorScreenPos(ImVec2(bpMax.x - btnW - 10.0f, bp.y + (bannerH - btnH) * 0.5f));
+        if (UiTheme::PillButton("Enable HUD", ImVec2(btnW, btnH), true, alpha)) {
+            theme.masterHudVisible = true;
+            Config::Save();
+            ShowToast("Master HUD enabled");
+        }
+        ImGui::SetCursorScreenPos(ImVec2(bp.x, bpMax.y + 10.0f));
+        ImGui::Dummy(ImVec2(availW, 0.0f));
+    }
+
+    // Search + Category Filter Row
     float searchW = std::clamp(availW * 0.42f, 180.0f, 260.0f);
 
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 9.0f);
@@ -371,18 +439,17 @@ void RenderModulesTab(float alpha) {
 
     ImGui::Dummy(ImVec2(1.0f, 4.0f));
 
-    // Responsive 3-column Flarial Module Card Grid
-    int cols = (availW >= 540.0f) ? 3 : 2;
-    float gap = 12.0f;
+    // Compact 3-column minimal flat module cards (no AI filler descriptions or redundant tags)
+    int cols = (availW >= 520.0f) ? 3 : 2;
+    float gap = 10.0f;
     float cardW = (availW - gap * static_cast<float>(cols - 1)) / static_cast<float>(cols);
-    const float cardH = 126.0f;
+    const float cardH = 88.0f;
     const auto& f = UiTheme::Fonts();
 
     int visibleIdx = 0;
     for (auto& mod : modules) {
         if (!MatchesCategory(mod.category, g_categoryFilter)) continue;
-        if (!ContainsCaseInsensitive(mod.name, g_searchBuf) &&
-            !ContainsCaseInsensitive(mod.description, g_searchBuf)) {
+        if (!ContainsCaseInsensitive(mod.name, g_searchBuf)) {
             continue;
         }
 
@@ -396,79 +463,47 @@ void RenderModulesTab(float alpha) {
         ImDrawList* dl = ImGui::GetWindowDrawList();
 
         bool hovered = ImGui::IsMouseHoveringRect(p, pMax) && ImGui::IsWindowHovered();
-        float hov = UiTheme::AnimFloat(ImGui::GetID("##card_hov"), hovered ? 1.0f : 0.0f, 14.0f);
-        float en = UiTheme::AnimFloat(ImGui::GetID("##card_en"), mod.enabled ? 1.0f : 0.0f, 14.0f);
+        float hov = UiTheme::AnimFloat(ImGui::GetID("##card_hov"), hovered ? 1.0f : 0.0f, 16.0f);
+        float en = UiTheme::AnimFloat(ImGui::GetID("##card_en"), mod.enabled ? 1.0f : 0.0f, 16.0f);
 
-        // Card drop shadow
-        dl->AddRectFilled(ImVec2(p.x + 1.0f, p.y + 3.0f), ImVec2(pMax.x + 1.0f, pMax.y + 4.0f),
-                          IM_COL32(0, 0, 0, static_cast<int>(70.0f * alpha)), 12.0f);
-
-        // Card obsidian surface
+        // Clean neutral dark flat card
         ImU32 cardBg = IM_COL32(
-            static_cast<int>(26.0f + 8.0f * hov),
             static_cast<int>(24.0f + 7.0f * hov),
-            static_cast<int>(35.0f + 10.0f * hov),
-            static_cast<int>(236.0f * alpha));
-        dl->AddRectFilled(p, pMax, cardBg, 12.0f);
+            static_cast<int>(24.0f + 7.0f * hov),
+            static_cast<int>(28.0f + 8.0f * hov),
+            static_cast<int>(250.0f * alpha));
+        dl->AddRectFilled(p, pMax, cardBg, 7.0f);
 
-        // Subtle ambient accent tint at top when enabled
-        if (en > 0.02f) {
-            dl->AddRectFilledMultiColor(
-                ImVec2(p.x + 1.0f, p.y + 1.0f),
-                ImVec2(pMax.x - 1.0f, p.y + 52.0f),
-                UiTheme::ToU32(UiTheme::Accent(0.14f * en * alpha)),
-                UiTheme::ToU32(UiTheme::Accent(0.04f * en * alpha)),
-                UiTheme::ToU32(UiTheme::Accent(0.0f)),
-                UiTheme::ToU32(UiTheme::Accent(0.0f)));
-        }
+        ImU32 borderCol = (en > 0.05f)
+            ? UiTheme::ToU32(UiTheme::Accent((0.35f + 0.45f * en) * alpha))
+            : IM_COL32(255, 255, 255, static_cast<int>((14.0f + 16.0f * hov) * alpha));
+        dl->AddRect(p, pMax, borderCol, 7.0f, 0, (en > 0.5f) ? 1.3f : 1.0f);
 
-        // Card border (illuminates on hover or when enabled)
-        ImU32 borderCol = (en > 0.05f || hov > 0.05f)
-            ? UiTheme::ToU32(UiTheme::Accent((0.18f + 0.36f * en + 0.25f * hov) * alpha))
-            : IM_COL32(255, 255, 255, static_cast<int>(18.0f * alpha));
-        dl->AddRect(p, pMax, borderCol, 12.0f, 0, 1.0f + 0.4f * hov);
-
-        // Icon badge (top-left)
-        ImVec2 badgeMin(p.x + 14.0f, p.y + 14.0f);
-        ImVec2 badgeMax(badgeMin.x + 34.0f, badgeMin.y + 34.0f);
+        // Icon + Module Name (top row)
+        ImVec2 badgeMin(p.x + 12.0f, p.y + 12.0f);
+        ImVec2 badgeMax(badgeMin.x + 28.0f, badgeMin.y + 28.0f);
         ImU32 badgeBg = en > 0.05f
-            ? UiTheme::ToU32(UiTheme::Accent((0.15f + 0.14f * en) * alpha))
-            : IM_COL32(42, 39, 56, static_cast<int>(210.0f * alpha));
-        dl->AddRectFilled(badgeMin, badgeMax, badgeBg, 9.0f);
+            ? UiTheme::ToU32(UiTheme::Accent(0.18f * alpha))
+            : IM_COL32(34, 34, 40, static_cast<int>(240.0f * alpha));
+        dl->AddRectFilled(badgeMin, badgeMax, badgeBg, 6.0f);
 
         ImU32 iconCol = en > 0.05f
             ? UiTheme::ToU32(UiTheme::AccentBright(alpha))
-            : IM_COL32(185, 181, 204, static_cast<int>(230.0f * alpha));
-        UiTheme::DrawModuleIcon(dl, mod.id, ImVec2(badgeMin.x + 17.0f, badgeMin.y + 17.0f), 19.0f, iconCol);
+            : IM_COL32(170, 170, 180, static_cast<int>(235.0f * alpha));
+        UiTheme::DrawModuleIcon(dl, mod.id, ImVec2(badgeMin.x + 14.0f, badgeMin.y + 14.0f), 16.0f, iconCol);
 
-        // Module title
-        dl->AddText(f.bold, f.bold->FontSize * 0.94f,
-                    ImVec2(badgeMax.x + 10.0f, p.y + 15.0f),
-                    IM_COL32(250, 249, 255, static_cast<int>(255.0f * alpha)), mod.name.c_str());
+        dl->AddText(f.bold, f.bold->FontSize * 0.90f,
+                    ImVec2(badgeMax.x + 10.0f, p.y + 17.0f),
+                    IM_COL32(246, 246, 250, static_cast<int>(255.0f * alpha)), mod.name.c_str());
 
-        // Short category tag under title
-        const char* catStr = (mod.category == ModuleCategory::Hud)
-            ? "HUD" : (mod.category == ModuleCategory::PvP ? "PvP" : "Utility");
-        dl->AddText(f.small, f.small->FontSize * 0.90f,
-                    ImVec2(badgeMax.x + 10.0f, p.y + 34.0f),
-                    IM_COL32(138, 134, 158, static_cast<int>(220.0f * alpha)), catStr);
-
-        // Description (clipped to card width)
-        dl->PushClipRect(ImVec2(p.x + 14.0f, p.y + 54.0f), ImVec2(pMax.x - 14.0f, p.y + 84.0f), true);
-        dl->AddText(f.small, f.small->FontSize * 0.92f,
-                    ImVec2(p.x + 14.0f, p.y + 56.0f),
-                    IM_COL32(162, 158, 180, static_cast<int>(225.0f * alpha)),
-                    mod.description.c_str(), nullptr, cardW - 28.0f);
-        dl->PopClipRect();
-
-        // Bottom controls: Toggle switch left, Options button right
-        ImGui::SetCursorScreenPos(ImVec2(p.x + 14.0f, pMax.y - 34.0f));
+        // Bottom controls: Toggle left, Settings right
+        ImGui::SetCursorScreenPos(ImVec2(p.x + 12.0f, pMax.y - 32.0f));
         if (UiTheme::ToggleSwitch("##en", &mod.enabled, alpha)) {
             Config::Save();
         }
 
-        ImGui::SetCursorScreenPos(ImVec2(pMax.x - 84.0f, pMax.y - 36.0f));
-        if (UiTheme::PillButton("Options", ImVec2(70.0f, 26.0f), false, alpha)) {
+        ImGui::SetCursorScreenPos(ImVec2(pMax.x - 76.0f, pMax.y - 34.0f));
+        if (UiTheme::PillButton("Settings", ImVec2(64.0f, 24.0f), false, alpha)) {
             g_selectedModuleKey = mod.key;
             g_tabFade = 0.0f;
         }
@@ -740,6 +775,10 @@ void RenderSettingsTab(const FrameStats& stats, float alpha) {
 
 } // namespace
 
+void ClickGui::ShowToast(const char* msg) {
+    ShowToastInternal(msg);
+}
+
 void ClickGui::Render(const FrameStats& stats) {
     float dt = ImGui::GetIO().DeltaTime;
 
@@ -765,23 +804,21 @@ void ClickGui::Render(const FrameStats& stats) {
     ImDrawList* bg = ImGui::GetBackgroundDrawList();
     bg->AddRectFilled(ImVec2(0, 0), vp, IM_COL32(6, 5, 11, static_cast<int>(138.0f * g_openAnim)));
 
-    // Responsive, generous Flarial-style modal dimensions
+    // Responsive flat Flarial-style modal dimensions (constant size -> zero layout reflow jitter!)
     float autoScale = UiTheme::ComputeAutoScale(stats.height);
-    float baseW = std::clamp(920.0f * autoScale, 680.0f, vp.x - 48.0f);
-    float baseH = std::clamp(580.0f * autoScale, 440.0f, vp.y - 48.0f);
+    float baseW = std::clamp(900.0f * autoScale, 680.0f, vp.x - 48.0f);
+    float baseH = std::clamp(560.0f * autoScale, 440.0f, vp.y - 48.0f);
+    float slideOffset = (1.0f - g_openAnim) * 14.0f;
 
-    // Subtle open scale-in (0.94 -> 1.0)
-    float scaleAnim = 0.94f + 0.06f * g_openAnim;
-    ImVec2 winSize(baseW * scaleAnim, baseH * scaleAnim);
+    ImGui::SetNextWindowSize(ImVec2(baseW, baseH), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f + slideOffset), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
 
-    ImGui::SetNextWindowSize(winSize, ImGuiCond_Always);
-    ImGui::SetNextWindowPos(ImVec2(vp.x * 0.5f, vp.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 16.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, g_openAnim);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.2f);
-    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.051f, 0.072f, 0.96f * g_openAnim));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.11f * g_openAnim));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.055f, 0.055f, 0.063f, 0.98f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
 
     ImGuiWindowFlags flags =
         ImGuiWindowFlags_NoCollapse |
@@ -794,54 +831,46 @@ void ClickGui::Render(const FrameStats& stats) {
 
     const auto& f = UiTheme::Fonts();
     if (ImGui::Begin("##HorizonClickGui", nullptr, flags)) {
-        // Subtle outer glow behind modal
-        ImVec2 wp = ImGui::GetWindowPos();
-        ImVec2 ws = ImGui::GetWindowSize();
-        bg->AddRect(ImVec2(wp.x - 1.0f, wp.y - 1.0f), ImVec2(wp.x + ws.x + 1.0f, wp.y + ws.y + 1.0f),
-                    UiTheme::ToU32(UiTheme::Accent(0.28f * g_openAnim)), 17.0f, 0, 2.0f);
-
-        float sidebarW = std::clamp(215.0f * autoScale, 185.0f, 240.0f);
+        float sidebarW = std::clamp(190.0f * autoScale, 168.0f, 210.0f);
 
         // ---------- Left Navigation Sidebar ----------
-        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.078f, 0.072f, 0.102f, 0.98f * g_openAnim));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.071f, 0.071f, 0.082f, 1.00f));
         if (ImGui::BeginChild("##Sidebar", ImVec2(sidebarW, 0.0f), false)) {
             ImDrawList* sdl = ImGui::GetWindowDrawList();
             ImVec2 sp = ImGui::GetWindowPos();
             ImVec2 ss = ImGui::GetWindowSize();
 
-            // Subtle right divider line
+            // Clean 1px right divider line
             sdl->AddLine(ImVec2(sp.x + ss.x - 1.0f, sp.y), ImVec2(sp.x + ss.x - 1.0f, sp.y + ss.y),
-                         IM_COL32(255, 255, 255, static_cast<int>(18.0f * g_openAnim)), 1.0f);
+                         IM_COL32(255, 255, 255, static_cast<int>(16.0f * g_openAnim)), 1.0f);
 
-            // Brand Header with custom Horizon vector logo
-            UiTheme::DrawHorizonLogo(sdl, ImVec2(sp.x + 36.0f, sp.y + 38.0f), 16.0f, g_openAnim);
-            sdl->AddText(f.title, f.title->FontSize * 0.92f, ImVec2(sp.x + 62.0f, sp.y + 21.0f),
-                         IM_COL32(252, 251, 255, static_cast<int>(255.0f * g_openAnim)), "HORIZON");
-            sdl->AddText(f.small, f.small->FontSize * 0.92f, ImVec2(sp.x + 63.0f, sp.y + 47.0f),
-                         UiTheme::ToU32(UiTheme::AccentBright(0.92f * g_openAnim)), "EDUCATION 26.32");
+            // Minimal clean title (no clutter subtitle or glowing logo)
+            sdl->AddText(f.title, f.title->FontSize * 0.88f, ImVec2(sp.x + 20.0f, sp.y + 24.0f),
+                         IM_COL32(246, 246, 250, static_cast<int>(255.0f * g_openAnim)), "Horizon");
 
-            // Navigation items with animated sliding indicator
-            const char* tabs[] = {"Modules", "Appearance", "SDK Info", "Settings"};
-            const float navStartY = 92.0f;
-            const float navItemH = 42.0f;
-            const float navGap = 6.0f;
-            float targetIndY = sp.y + navStartY + static_cast<float>(g_activeTab) * (navItemH + navGap);
+            // Navigation items with window-local sliding indicator
+            const char* tabs[] = {"Modules", "Appearance", "SDK", "Settings"};
+            const float navStartY = 74.0f;
+            const float navItemH = 38.0f;
+            const float navGap = 4.0f;
+            float targetLocalY = navStartY + static_cast<float>(g_activeTab) * (navItemH + navGap);
             if (!g_navIndicatorInit) {
-                g_navIndicatorY = targetIndY;
+                g_navIndicatorY = targetLocalY;
                 g_navIndicatorInit = true;
             } else {
-                g_navIndicatorY = UiTheme::ExpLerp(g_navIndicatorY, targetIndY, 18.0f, dt);
+                g_navIndicatorY = UiTheme::ExpLerp(g_navIndicatorY, targetLocalY, 20.0f, dt);
             }
+            float indScreenY = sp.y + g_navIndicatorY;
 
-            // Sliding active pill background + left accent bar
+            // Flat active pill background + left accent bar
             sdl->AddRectFilled(
-                ImVec2(sp.x + 12.0f, g_navIndicatorY),
-                ImVec2(sp.x + ss.x - 12.0f, g_navIndicatorY + navItemH),
-                UiTheme::ToU32(UiTheme::Accent(0.18f * g_openAnim)), 10.0f);
+                ImVec2(sp.x + 12.0f, indScreenY),
+                ImVec2(sp.x + ss.x - 12.0f, indScreenY + navItemH),
+                UiTheme::ToU32(UiTheme::Accent(0.16f * g_openAnim)), 7.0f);
             sdl->AddRectFilled(
-                ImVec2(sp.x + 12.0f, g_navIndicatorY + 9.0f),
-                ImVec2(sp.x + 15.5f, g_navIndicatorY + navItemH - 9.0f),
-                UiTheme::ToU32(UiTheme::AccentBright(g_openAnim)), 2.0f);
+                ImVec2(sp.x + 12.0f, indScreenY + 8.0f),
+                ImVec2(sp.x + 15.0f, indScreenY + navItemH - 8.0f),
+                UiTheme::ToU32(UiTheme::AccentBright(g_openAnim)), 1.5f);
 
             for (int i = 0; i < 4; ++i) {
                 float y = navStartY + static_cast<float>(i) * (navItemH + navGap);
@@ -878,25 +907,12 @@ void ClickGui::Render(const FrameStats& stats) {
                              txtCol, tabs[i]);
             }
 
-            // Bottom Quick Actions: Edit HUD Layout + Close
-            float bottomY = ss.y - 110.0f;
-            ImGui::SetCursorPos(ImVec2(14.0f, bottomY));
-            if (UiTheme::PillButton("Edit HUD Layout", ImVec2(ss.x - 28.0f, 36.0f), true, g_openAnim)) {
+            // Bottom Quick Action: Edit HUD
+            float bottomY = ss.y - 52.0f;
+            ImGui::SetCursorPos(ImVec2(12.0f, bottomY));
+            if (UiTheme::PillButton("Edit HUD", ImVec2(ss.x - 24.0f, 34.0f), true, g_openAnim)) {
                 InputManager::SetHudEditMode(true);
             }
-
-            ImGui::SetCursorPos(ImVec2(14.0f, bottomY + 44.0f));
-            if (UiTheme::PillButton("Close (ESC)", ImVec2(ss.x - 28.0f, 32.0f), false, g_openAnim)) {
-                InputManager::SetMenuOpen(false);
-            }
-
-            // Micro footer
-            char foot[48]{};
-            snprintf(foot, sizeof(foot), "%s  |  %.0f FPS", stats.backendName, stats.fps);
-            ImVec2 fSz = f.small->CalcTextSizeA(f.small->FontSize * 0.85f, FLT_MAX, 0.0f, foot);
-            sdl->AddText(f.small, f.small->FontSize * 0.85f,
-                         ImVec2(sp.x + (ss.x - fSz.x) * 0.5f, sp.y + ss.y - 22.0f),
-                         IM_COL32(118, 114, 138, static_cast<int>(210.0f * g_openAnim)), foot);
         }
         ImGui::EndChild();
         ImGui::PopStyleColor();
@@ -923,7 +939,7 @@ void ClickGui::Render(const FrameStats& stats) {
     ImGui::End();
 
     ImGui::PopStyleColor(2);
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleVar(4);
 
     RenderToast(stats);
 }

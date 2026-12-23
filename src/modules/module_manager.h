@@ -23,7 +23,10 @@ enum class ModuleId {
     ArmorHud,
     InventoryHud,
     ArrowCounter,
-    GuiScale
+    GuiScale,
+    TimeChanger,
+    BlockOutline,
+    Tablist
 };
 
 enum class ModuleCategory {
@@ -42,8 +45,8 @@ struct HudModule {
     float posX = 18.0f;
     float posY = 18.0f;
     float scale = 1.0f;
-    float bgAlpha = 0.62f;
-    bool showBorder = true;
+    float bgAlpha = 0.48f;
+    bool showBorder = false;
     bool hasHud = true;
 
     // Keystrokes-specific options
@@ -77,15 +80,27 @@ struct HudModule {
 
     // GUI Scale Changer-specific options
     float guiScaleValue = 1.50f;     // Minecraft GuiData float scale (0.50 - 4.00)
+
+    // Time Changer-specific options
+    float timeValue = 6000.0f;       // 0=Sunrise, 6000=Noon, 12000=Sunset, 18000=Midnight
+
+    // Block Outline-specific options
+    float outlineColor[4] = {0.22f, 0.74f, 0.97f, 0.95f}; // Line RGBA
+    bool outlineFill = true;         // Render translucent fill overlay on selected block
+    float outlineFillColor[4] = {0.22f, 0.74f, 0.97f, 0.28f}; // Fill RGBA
+    bool outlineRainbow = false;     // Chroma rainbow mode
+
+    // Tablist-specific options
+    bool tablistShowFooter = true;   // Show FPS & XYZ in Tablist footer
 };
 
 struct ClientTheme {
-    float accentColor[4] = {0.98f, 0.22f, 0.38f, 1.00f}; // Flarial Crimson default
-    float rounding = 10.0f;
+    float accentColor[4] = {0.92f, 0.25f, 0.35f, 1.00f};
+    float rounding = 4.0f;
     bool masterHudVisible = true;
     int hudFontStyle = 0;            // 0 = Modern (Segoe), 1 = Minecraft (Mojangles)
     bool hudTextShadow = true;       // Crisp Minecraft-style drop shadow
-    bool hudAccentBar = true;        // Sleek left accent stripe on HUD pills
+    bool hudAccentBar = false;       // Optional left accent stripe on HUD panels
     float uiScale = 1.0f;            // User scale multiplier (0.8 - 1.4)
     int layoutVersion = 2;           // v2 = Minecraft-native distributed layout
 };

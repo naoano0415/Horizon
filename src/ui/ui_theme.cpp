@@ -137,38 +137,38 @@ void UiTheme::LoadFonts() {
 void UiTheme::ApplyBaseStyle() {
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 14.0f;
-    style.ChildRounding = 10.0f;
-    style.FrameRounding = 8.0f;
-    style.GrabRounding = 8.0f;
-    style.PopupRounding = 10.0f;
-    style.ScrollbarRounding = 10.0f;
-    style.ScrollbarSize = 8.0f;
+    style.WindowRounding = 10.0f;
+    style.ChildRounding = 8.0f;
+    style.FrameRounding = 6.0f;
+    style.GrabRounding = 6.0f;
+    style.PopupRounding = 8.0f;
+    style.ScrollbarRounding = 6.0f;
+    style.ScrollbarSize = 6.0f;
     style.WindowBorderSize = 1.0f;
-    style.ChildBorderSize = 1.0f;
+    style.ChildBorderSize = 0.0f;
     style.FramePadding = ImVec2(10.0f, 7.0f);
     style.ItemSpacing = ImVec2(10.0f, 8.0f);
     style.AntiAliasedLines = true;
     style.AntiAliasedFill = true;
 
     ImVec4* c = style.Colors;
-    c[ImGuiCol_WindowBg]        = ImVec4(0.055f, 0.051f, 0.071f, 0.96f);
-    c[ImGuiCol_ChildBg]         = ImVec4(0.082f, 0.076f, 0.104f, 0.92f);
-    c[ImGuiCol_PopupBg]         = ImVec4(0.075f, 0.070f, 0.095f, 0.98f);
-    c[ImGuiCol_Border]          = ImVec4(1.00f, 1.00f, 1.00f, 0.09f);
-    c[ImGuiCol_FrameBg]         = ImVec4(0.115f, 0.108f, 0.145f, 0.95f);
-    c[ImGuiCol_FrameBgHovered]  = ImVec4(0.155f, 0.145f, 0.195f, 1.00f);
-    c[ImGuiCol_FrameBgActive]   = ImVec4(0.195f, 0.180f, 0.245f, 1.00f);
-    c[ImGuiCol_Button]          = ImVec4(0.135f, 0.125f, 0.170f, 0.95f);
-    c[ImGuiCol_ButtonHovered]   = ImVec4(0.185f, 0.170f, 0.230f, 1.00f);
-    c[ImGuiCol_ButtonActive]    = ImVec4(0.230f, 0.210f, 0.285f, 1.00f);
-    c[ImGuiCol_ScrollbarBg]     = ImVec4(0.04f, 0.04f, 0.05f, 0.00f);
-    c[ImGuiCol_ScrollbarGrab]   = ImVec4(1.00f, 1.00f, 1.00f, 0.16f);
-    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.28f);
-    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(1.00f, 1.00f, 1.00f, 0.42f);
-    c[ImGuiCol_Text]            = ImVec4(0.96f, 0.95f, 0.98f, 1.00f);
-    c[ImGuiCol_TextDisabled]    = ImVec4(0.60f, 0.58f, 0.67f, 1.00f);
-    c[ImGuiCol_Separator]       = ImVec4(1.00f, 1.00f, 1.00f, 0.08f);
+    c[ImGuiCol_WindowBg]        = ImVec4(0.055f, 0.055f, 0.063f, 0.98f); // #0E0E10 neutral dark
+    c[ImGuiCol_ChildBg]         = ImVec4(0.071f, 0.071f, 0.082f, 1.00f); // #121215
+    c[ImGuiCol_PopupBg]         = ImVec4(0.071f, 0.071f, 0.082f, 0.98f);
+    c[ImGuiCol_Border]          = ImVec4(1.00f, 1.00f, 1.00f, 0.07f);
+    c[ImGuiCol_FrameBg]         = ImVec4(0.110f, 0.110f, 0.125f, 1.00f);
+    c[ImGuiCol_FrameBgHovered]  = ImVec4(0.140f, 0.140f, 0.160f, 1.00f);
+    c[ImGuiCol_FrameBgActive]   = ImVec4(0.170f, 0.170f, 0.195f, 1.00f);
+    c[ImGuiCol_Button]          = ImVec4(0.120f, 0.120f, 0.138f, 1.00f);
+    c[ImGuiCol_ButtonHovered]   = ImVec4(0.160f, 0.160f, 0.184f, 1.00f);
+    c[ImGuiCol_ButtonActive]    = ImVec4(0.195f, 0.195f, 0.224f, 1.00f);
+    c[ImGuiCol_ScrollbarBg]     = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+    c[ImGuiCol_ScrollbarGrab]   = ImVec4(1.00f, 1.00f, 1.00f, 0.14f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(1.00f, 1.00f, 1.00f, 0.24f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(1.00f, 1.00f, 1.00f, 0.36f);
+    c[ImGuiCol_Text]            = ImVec4(0.95f, 0.95f, 0.96f, 1.00f);
+    c[ImGuiCol_TextDisabled]    = ImVec4(0.54f, 0.54f, 0.58f, 1.00f);
+    c[ImGuiCol_Separator]       = ImVec4(1.00f, 1.00f, 1.00f, 0.07f);
 }
 
 const UiFonts& UiTheme::Fonts() {
@@ -229,8 +229,10 @@ const ThemePreset* UiTheme::GetPresets(int& outCount) {
 }
 
 float UiTheme::ExpLerp(float current, float target, float speed, float dt) {
-    float k = 1.0f - std::exp(-speed * std::clamp(dt, 0.0001f, 0.1f));
-    return current + (target - current) * k;
+    if (std::fabs(target - current) < 0.002f) return target;
+    float k = 1.0f - std::exp(-speed * std::clamp(dt, 0.0001f, 0.05f));
+    float next = current + (target - current) * k;
+    return (std::fabs(target - next) < 0.002f) ? target : next;
 }
 
 float UiTheme::AnimFloat(ImGuiID id, float target, float speed) {
@@ -496,6 +498,34 @@ void UiTheme::DrawModuleIcon(ImDrawList* dl, ModuleId id, const ImVec2& c, float
             dl->AddLine(p1, ImVec2(p1.x, p1.y - r * 0.30f), col, 1.6f);
             break;
         }
+        case ModuleId::TimeChanger: {
+            // Crescent moon + small sun dot
+            dl->AddCircle(c, r * 0.78f, col, 18, 1.7f);
+            dl->AddLine(c, ImVec2(c.x, c.y - r * 0.48f), col, 1.6f);
+            dl->AddLine(c, ImVec2(c.x + r * 0.42f, c.y - r * 0.10f), col, 1.6f);
+            dl->AddCircleFilled(ImVec2(c.x + r * 0.65f, c.y - r * 0.65f), r * 0.22f, col, 12);
+            break;
+        }
+        case ModuleId::BlockOutline: {
+            // 3D wireframe cube
+            float b = r * 0.64f;
+            float off = r * 0.28f;
+            dl->AddRect(ImVec2(c.x - b, c.y - b + off), ImVec2(c.x + b - off, c.y + b), col, 1.0f, 0, 1.6f);
+            dl->AddRect(ImVec2(c.x - b + off, c.y - b), ImVec2(c.x + b, c.y + b - off), col, 1.0f, 0, 1.3f);
+            dl->AddLine(ImVec2(c.x - b, c.y - b + off), ImVec2(c.x - b + off, c.y - b), col, 1.3f);
+            dl->AddLine(ImVec2(c.x + b - off, c.y - b + off), ImVec2(c.x + b, c.y - b), col, 1.3f);
+            dl->AddLine(ImVec2(c.x + b - off, c.y + b), ImVec2(c.x + b, c.y + b - off), col, 1.3f);
+            break;
+        }
+        case ModuleId::Tablist: {
+            // Horizontal player rows
+            float w = r * 0.85f;
+            dl->AddRect(ImVec2(c.x - w, c.y - r * 0.76f), ImVec2(c.x + w, c.y + r * 0.76f), col, 2.0f, 0, 1.6f);
+            dl->AddLine(ImVec2(c.x - w * 0.65f, c.y - r * 0.30f), ImVec2(c.x + w * 0.65f, c.y - r * 0.30f), col, 1.6f);
+            dl->AddLine(ImVec2(c.x - w * 0.65f, c.y + r * 0.05f), ImVec2(c.x + w * 0.65f, c.y + r * 0.05f), col, 1.6f);
+            dl->AddLine(ImVec2(c.x - w * 0.65f, c.y + r * 0.40f), ImVec2(c.x + w * 0.45f, c.y + r * 0.40f), col, 1.6f);
+            break;
+        }
     }
 }
 
@@ -504,52 +534,33 @@ void UiTheme::DrawGlassPanel(ImDrawList* dl, const ImVec2& pMin, const ImVec2& p
                              bool accentBar, float alphaMul, bool highlighted) {
     float effBg = std::clamp(bgAlpha, 0.0f, 1.0f) * alphaMul;
 
-    // Soft outer drop shadow
-    if (effBg > 0.08f) {
-        dl->AddRectFilled(
-            ImVec2(pMin.x + 1.0f, pMin.y + 3.0f),
-            ImVec2(pMax.x + 1.0f, pMax.y + 4.0f),
-            IM_COL32(0, 0, 0, static_cast<int>(effBg * 95.0f)), rounding + 1.0f);
-    }
-
-    // Obsidian glass body
+    // Clean neutral dark flat panel
     dl->AddRectFilled(pMin, pMax,
-                      IM_COL32(14, 13, 20, static_cast<int>(effBg * 255.0f)), rounding);
+                      IM_COL32(10, 10, 12, static_cast<int>(effBg * 255.0f)), rounding);
 
-    // Subtle top specular sheen
-    if (effBg > 0.15f) {
-        dl->AddRectFilledMultiColor(
-            ImVec2(pMin.x + 1.0f, pMin.y + 1.0f),
-            ImVec2(pMax.x - 1.0f, pMin.y + (pMax.y - pMin.y) * 0.45f),
-            IM_COL32(255, 255, 255, static_cast<int>(effBg * 16.0f)),
-            IM_COL32(255, 255, 255, static_cast<int>(effBg * 16.0f)),
-            IM_COL32(255, 255, 255, 0),
-            IM_COL32(255, 255, 255, 0));
-    }
-
-    // Optional left accent indicator bar
+    // Optional crisp left accent bar
     if (accentBar) {
         float h = pMax.y - pMin.y;
-        float pad = std::clamp(h * 0.22f, 4.0f, 8.0f);
+        float pad = std::clamp(h * 0.20f, 4.0f, 7.0f);
         dl->AddRectFilled(
-            ImVec2(pMin.x + 3.0f, pMin.y + pad),
-            ImVec2(pMin.x + 6.0f, pMax.y - pad),
-            ToU32(Accent(0.95f * alphaMul)), 2.0f);
+            ImVec2(pMin.x + 2.5f, pMin.y + pad),
+            ImVec2(pMin.x + 5.0f, pMax.y - pad),
+            ToU32(Accent(0.95f * alphaMul)), 1.5f);
     }
 
-    // Crisp rim border
+    // Hairline flat border
     if (showBorder || highlighted) {
         ImU32 borderCol = highlighted
             ? ToU32(Accent(0.95f * alphaMul))
-            : IM_COL32(255, 255, 255, static_cast<int>(34.0f * alphaMul));
-        dl->AddRect(pMin, pMax, borderCol, rounding, 0, highlighted ? 1.8f : 1.0f);
+            : IM_COL32(255, 255, 255, static_cast<int>(24.0f * alphaMul));
+        dl->AddRect(pMin, pMax, borderCol, rounding, 0, highlighted ? 1.6f : 1.0f);
     }
 }
 
 bool UiTheme::ToggleSwitch(const char* id, bool* value, float alphaMul) {
     ImGui::PushID(id);
-    const float w = 44.0f;
-    const float h = 24.0f;
+    const float w = 40.0f;
+    const float h = 22.0f;
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool pressed = ImGui::InvisibleButton("##toggle", ImVec2(w, h));
     if (pressed) {
@@ -558,36 +569,30 @@ bool UiTheme::ToggleSwitch(const char* id, bool* value, float alphaMul) {
     bool hovered = ImGui::IsItemHovered();
 
     ImGuiID animId = ImGui::GetItemID();
-    float t = AnimFloat(animId, *value ? 1.0f : 0.0f, 16.0f);
-    float hov = AnimFloat(animId ^ 0x55AA3311u, hovered ? 1.0f : 0.0f, 14.0f);
+    float t = AnimFloat(animId, *value ? 1.0f : 0.0f, 18.0f);
+    float hov = AnimFloat(animId ^ 0x55AA3311u, hovered ? 1.0f : 0.0f, 16.0f);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 pMax(p.x + w, p.y + h);
     float r = h * 0.5f;
 
-    ImU32 offBg = IM_COL32(42, 39, 54, static_cast<int>(235.0f * alphaMul));
-    ImU32 onBg = ToU32(Accent(0.95f * alphaMul));
+    ImU32 offBg = IM_COL32(44, 44, 56, static_cast<int>(245.0f * alphaMul));
+    ImU32 onBg = ToU32(Accent(0.96f * alphaMul));
     ImU32 trackCol = LerpCol(offBg, onBg, t);
 
-    // Subtle glow when active
-    if (t > 0.05f) {
-        dl->AddRectFilled(ImVec2(p.x - 1.5f, p.y - 1.5f), ImVec2(pMax.x + 1.5f, pMax.y + 1.5f),
-                          ToU32(Accent(0.24f * t * alphaMul)), r + 1.5f);
+    dl->AddRectFilled(p, pMax, trackCol, r);
+    if (hov > 0.02f) {
+        dl->AddRect(p, pMax,
+                    IM_COL32(255, 255, 255, static_cast<int>(38.0f * hov * alphaMul)),
+                    r, 0, 1.0f);
     }
 
-    dl->AddRectFilled(p, pMax, trackCol, r);
-    dl->AddRect(p, pMax,
-                IM_COL32(255, 255, 255, static_cast<int>((22.0f + 26.0f * hov) * alphaMul)),
-                r, 0, 1.0f);
-
-    // Sliding knob
+    // Crisp flat sliding knob
     float knobR = (h - 6.0f) * 0.5f;
     float knobX = p.x + r + t * (w - h);
     float knobY = p.y + r;
-    dl->AddCircleFilled(ImVec2(knobX, knobY + 1.0f), knobR,
-                        IM_COL32(0, 0, 0, static_cast<int>(80.0f * alphaMul)), 18);
     dl->AddCircleFilled(ImVec2(knobX, knobY), knobR,
-                        IM_COL32(250, 249, 255, static_cast<int>(255.0f * alphaMul)), 18);
+                        IM_COL32(250, 250, 255, static_cast<int>(255.0f * alphaMul)), 18);
 
     ImGui::PopID();
     return pressed;
@@ -596,43 +601,45 @@ bool UiTheme::ToggleSwitch(const char* id, bool* value, float alphaMul) {
 bool UiTheme::SettingToggleRow(const char* label, const char* desc, bool* value, float alphaMul) {
     ImGui::PushID(label);
     float availW = ImGui::GetContentRegionAvail().x;
-    float rowH = (desc && desc[0] != '\0') ? 54.0f : 42.0f;
+    float rowH = (desc && desc[0] != '\0') ? 52.0f : 40.0f;
 
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    // Hover background highlight
     ImVec2 pMax(p.x + availW, p.y + rowH);
     bool hovered = ImGui::IsMouseHoveringRect(p, pMax) && ImGui::IsWindowHovered();
-    float hov = AnimFloat(ImGui::GetID("##rowhov"), hovered ? 1.0f : 0.0f, 14.0f);
+    float hov = AnimFloat(ImGui::GetID("##rowhov"), hovered ? 1.0f : 0.0f, 16.0f);
 
     dl->AddRectFilled(p, pMax,
-                      IM_COL32(30, 27, 39, static_cast<int>((150.0f + 55.0f * hov) * alphaMul)), 10.0f);
+                      IM_COL32(static_cast<int>(24.0f + 6.0f * hov),
+                               static_cast<int>(24.0f + 6.0f * hov),
+                               static_cast<int>(28.0f + 6.0f * hov),
+                               static_cast<int>(245.0f * alphaMul)), 7.0f);
     dl->AddRect(p, pMax,
-                IM_COL32(255, 255, 255, static_cast<int>((16.0f + 16.0f * hov) * alphaMul)), 10.0f);
+                IM_COL32(255, 255, 255, static_cast<int>((14.0f + 14.0f * hov) * alphaMul)), 7.0f);
 
     // Label & optional description
     float textX = p.x + 14.0f;
     if (desc && desc[0] != '\0') {
-        dl->AddText(g_fonts.bold, g_fonts.bold->FontSize * 0.92f,
+        dl->AddText(g_fonts.bold, g_fonts.bold->FontSize * 0.90f,
                     ImVec2(textX, p.y + 8.0f),
-                    IM_COL32(244, 243, 248, static_cast<int>(255.0f * alphaMul)), label);
-        dl->AddText(g_fonts.small, g_fonts.small->FontSize,
-                    ImVec2(textX, p.y + 29.0f),
-                    IM_COL32(150, 146, 166, static_cast<int>(230.0f * alphaMul)), desc);
+                    IM_COL32(244, 244, 250, static_cast<int>(255.0f * alphaMul)), label);
+        dl->AddText(g_fonts.small, g_fonts.small->FontSize * 0.96f,
+                    ImVec2(textX, p.y + 28.0f),
+                    IM_COL32(142, 142, 162, static_cast<int>(235.0f * alphaMul)), desc);
     } else {
-        float ty = p.y + (rowH - g_fonts.regular->FontSize) * 0.5f;
-        dl->AddText(g_fonts.regular, g_fonts.regular->FontSize,
+        float ty = p.y + (rowH - g_fonts.regular->FontSize * 0.94f) * 0.5f;
+        dl->AddText(g_fonts.regular, g_fonts.regular->FontSize * 0.94f,
                     ImVec2(textX, ty),
-                    IM_COL32(244, 243, 248, static_cast<int>(255.0f * alphaMul)), label);
+                    IM_COL32(244, 244, 250, static_cast<int>(255.0f * alphaMul)), label);
     }
 
     // Place toggle on the right
-    ImGui::SetCursorScreenPos(ImVec2(pMax.x - 58.0f, p.y + (rowH - 24.0f) * 0.5f));
+    ImGui::SetCursorScreenPos(ImVec2(pMax.x - 54.0f, p.y + (rowH - 22.0f) * 0.5f));
     bool changed = ToggleSwitch("##sw", value, alphaMul);
 
     // Advance cursor below row
-    ImGui::SetCursorScreenPos(ImVec2(p.x, pMax.y + 7.0f));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, pMax.y + 6.0f));
     ImGui::Dummy(ImVec2(availW, 0.0f));
     ImGui::PopID();
     return changed;
@@ -642,31 +649,31 @@ bool UiTheme::SliderFloat(const char* label, float* value, float minVal, float m
                           const char* fmt, float alphaMul) {
     ImGui::PushID(label);
     float availW = ImGui::GetContentRegionAvail().x;
-    const float rowH = 54.0f;
+    const float rowH = 52.0f;
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImVec2 pMax(p.x + availW, p.y + rowH);
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    dl->AddRectFilled(p, pMax, IM_COL32(30, 27, 39, static_cast<int>(150.0f * alphaMul)), 10.0f);
-    dl->AddRect(p, pMax, IM_COL32(255, 255, 255, static_cast<int>(16.0f * alphaMul)), 10.0f);
+    dl->AddRectFilled(p, pMax, IM_COL32(24, 24, 28, static_cast<int>(245.0f * alphaMul)), 7.0f);
+    dl->AddRect(p, pMax, IM_COL32(255, 255, 255, static_cast<int>(14.0f * alphaMul)), 7.0f);
 
-    // Top row: label left, formatted value badge right
-    dl->AddText(g_fonts.regular, g_fonts.regular->FontSize * 0.94f,
+    // Top row: label left, formatted value right
+    dl->AddText(g_fonts.regular, g_fonts.regular->FontSize * 0.92f,
                 ImVec2(p.x + 14.0f, p.y + 8.0f),
-                IM_COL32(242, 241, 247, static_cast<int>(255.0f * alphaMul)), label);
+                IM_COL32(242, 242, 248, static_cast<int>(255.0f * alphaMul)), label);
 
     char valBuf[32]{};
     snprintf(valBuf, sizeof(valBuf), fmt, *value);
     ImVec2 valSz = g_fonts.bold->CalcTextSizeA(g_fonts.bold->FontSize * 0.86f, FLT_MAX, 0.0f, valBuf);
     dl->AddText(g_fonts.bold, g_fonts.bold->FontSize * 0.86f,
-                ImVec2(pMax.x - 14.0f - valSz.x, p.y + 9.0f),
+                ImVec2(pMax.x - 14.0f - valSz.x, p.y + 8.0f),
                 ToU32(AccentBright(alphaMul)), valBuf);
 
     // Track area
     float trackX1 = p.x + 14.0f;
     float trackX2 = pMax.x - 14.0f;
     float trackW = std::max(40.0f, trackX2 - trackX1);
-    float trackY = p.y + 37.0f;
+    float trackY = p.y + 36.0f;
 
     ImGui::SetCursorScreenPos(ImVec2(trackX1 - 6.0f, trackY - 10.0f));
     ImGui::InvisibleButton("##slider", ImVec2(trackW + 12.0f, 20.0f));
@@ -685,29 +692,29 @@ bool UiTheme::SliderFloat(const char* label, float* value, float minVal, float m
     }
 
     float norm = (maxVal > minVal) ? std::clamp((*value - minVal) / (maxVal - minVal), 0.0f, 1.0f) : 0.0f;
-    float visualNorm = AnimFloat(ImGui::GetItemID(), norm, 24.0f);
-    float hovAnim = AnimFloat(ImGui::GetItemID() ^ 0x993311u, (hovered || active) ? 1.0f : 0.0f, 16.0f);
+    // Track 1:1 while dragging so slider feels crisp and responsive, animate only on external changes
+    float visualNorm = active ? norm : AnimFloat(ImGui::GetItemID(), norm, 28.0f);
+    if (active) {
+        g_animValues[ImGui::GetItemID()] = norm;
+    }
+    float hovAnim = AnimFloat(ImGui::GetItemID() ^ 0x993311u, (hovered || active) ? 1.0f : 0.0f, 18.0f);
 
-    // Track background
-    dl->AddRectFilled(ImVec2(trackX1, trackY - 3.0f), ImVec2(trackX2, trackY + 3.0f),
-                      IM_COL32(48, 44, 62, static_cast<int>(230.0f * alphaMul)), 3.0f);
+    // Flat track background
+    dl->AddRectFilled(ImVec2(trackX1, trackY - 2.5f), ImVec2(trackX2, trackY + 2.5f),
+                      IM_COL32(46, 46, 60, static_cast<int>(240.0f * alphaMul)), 2.5f);
     // Filled accent track
     float fillX = trackX1 + trackW * visualNorm;
     if (fillX > trackX1 + 2.0f) {
-        dl->AddRectFilled(ImVec2(trackX1, trackY - 3.0f), ImVec2(fillX, trackY + 3.0f),
-                          ToU32(Accent(0.95f * alphaMul)), 3.0f);
+        dl->AddRectFilled(ImVec2(trackX1, trackY - 2.5f), ImVec2(fillX, trackY + 2.5f),
+                          ToU32(Accent(0.96f * alphaMul)), 2.5f);
     }
 
-    // Thumb with hover glow
-    float thumbR = 6.5f + 1.5f * hovAnim;
-    if (hovAnim > 0.02f) {
-        dl->AddCircleFilled(ImVec2(fillX, trackY), thumbR + 4.5f,
-                            ToU32(Accent(0.28f * hovAnim * alphaMul)), 18);
-    }
+    // Crisp flat thumb
+    float thumbR = 6.0f + 1.2f * hovAnim;
     dl->AddCircleFilled(ImVec2(fillX, trackY), thumbR,
-                        IM_COL32(252, 250, 255, static_cast<int>(255.0f * alphaMul)), 18);
+                        IM_COL32(252, 252, 255, static_cast<int>(255.0f * alphaMul)), 18);
 
-    ImGui::SetCursorScreenPos(ImVec2(p.x, pMax.y + 7.0f));
+    ImGui::SetCursorScreenPos(ImVec2(p.x, pMax.y + 6.0f));
     ImGui::Dummy(ImVec2(availW, 0.0f));
     ImGui::PopID();
     return changed;
@@ -732,22 +739,23 @@ bool UiTheme::SegmentedControl(const char* id, int* current, const char* const* 
     if (count <= 0) return false;
     ImGui::PushID(id);
     float availW = ImGui::GetContentRegionAvail().x;
-    const float h = 36.0f;
+    const float h = 34.0f;
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImVec2 pMax(p.x + availW, p.y + h);
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    dl->AddRectFilled(p, pMax, IM_COL32(22, 20, 30, static_cast<int>(220.0f * alphaMul)), 9.0f);
-    dl->AddRect(p, pMax, IM_COL32(255, 255, 255, static_cast<int>(20.0f * alphaMul)), 9.0f);
+    dl->AddRectFilled(p, pMax, IM_COL32(22, 22, 26, static_cast<int>(245.0f * alphaMul)), 6.0f);
+    dl->AddRect(p, pMax, IM_COL32(255, 255, 255, static_cast<int>(16.0f * alphaMul)), 6.0f);
 
     float pad = 3.0f;
     float segW = (availW - pad * 2.0f) / static_cast<float>(count);
-    float animIdx = AnimFloat(ImGui::GetID("##seg_ind"), static_cast<float>(*current), 16.0f);
+    float clampedCur = static_cast<float>(std::clamp(*current, 0, count - 1));
+    float animIdx = std::clamp(AnimFloat(ImGui::GetID("##seg_ind"), clampedCur, 20.0f), 0.0f, static_cast<float>(count - 1));
 
-    // Animated sliding pill indicator
+    // Clean flat sliding indicator
     ImVec2 indMin(p.x + pad + animIdx * segW, p.y + pad);
     ImVec2 indMax(indMin.x + segW, pMax.y - pad);
-    dl->AddRectFilled(indMin, indMax, ToU32(Accent(0.90f * alphaMul)), 7.0f);
+    dl->AddRectFilled(indMin, indMax, ToU32(Accent(0.92f * alphaMul)), 5.0f);
 
     bool changed = false;
     for (int i = 0; i < count; ++i) {
@@ -764,12 +772,12 @@ bool UiTheme::SegmentedControl(const char* id, int* current, const char* const* 
 
         bool sel = (*current == i);
         ImFont* f = sel ? g_fonts.bold : g_fonts.regular;
-        float fSize = f->FontSize * 0.90f;
+        float fSize = f->FontSize * 0.88f;
         ImVec2 tSz = f->CalcTextSizeA(fSize, FLT_MAX, 0.0f, labels[i]);
         ImVec2 tPos(sMin.x + (segW - tSz.x) * 0.5f, p.y + (h - tSz.y) * 0.5f);
         ImU32 tCol = sel
             ? IM_COL32(255, 255, 255, static_cast<int>(255.0f * alphaMul))
-            : IM_COL32(175, 171, 192, static_cast<int>(230.0f * alphaMul));
+            : IM_COL32(168, 168, 188, static_cast<int>(235.0f * alphaMul));
         dl->AddText(f, fSize, tPos, tCol, labels[i]);
     }
 
@@ -786,33 +794,29 @@ bool UiTheme::PillButton(const char* label, const ImVec2& size, bool primary, fl
     bool hovered = ImGui::IsItemHovered();
     bool held = ImGui::IsItemActive();
 
-    float hov = AnimFloat(ImGui::GetItemID(), hovered ? 1.0f : 0.0f, 15.0f);
+    float hov = AnimFloat(ImGui::GetItemID(), hovered ? 1.0f : 0.0f, 18.0f);
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 pMax(p.x + size.x, p.y + size.y);
-    float r = 9.0f;
+    float r = 7.0f;
 
     if (primary) {
-        ImU32 base = ToU32(Accent((held ? 0.80f : 0.90f) * alphaMul));
+        ImU32 base = ToU32(Accent((held ? 0.82f : 0.94f) * alphaMul));
         ImU32 brt = ToU32(AccentBright(0.98f * alphaMul));
-        if (hov > 0.05f) {
-            dl->AddRectFilled(ImVec2(p.x - 1.5f, p.y - 1.5f), ImVec2(pMax.x + 1.5f, pMax.y + 1.5f),
-                              ToU32(Accent(0.24f * hov * alphaMul)), r + 1.5f);
-        }
         dl->AddRectFilled(p, pMax, LerpCol(base, brt, hov), r);
     } else {
-        ImU32 base = IM_COL32(34, 31, 45, static_cast<int>(225.0f * alphaMul));
-        ImU32 brt = IM_COL32(48, 44, 64, static_cast<int>(245.0f * alphaMul));
+        ImU32 base = IM_COL32(30, 30, 36, static_cast<int>(240.0f * alphaMul));
+        ImU32 brt = IM_COL32(42, 42, 50, static_cast<int>(250.0f * alphaMul));
         dl->AddRectFilled(p, pMax, LerpCol(base, brt, hov), r);
         dl->AddRect(p, pMax,
-                    IM_COL32(255, 255, 255, static_cast<int>((22.0f + 35.0f * hov) * alphaMul)), r);
+                    IM_COL32(255, 255, 255, static_cast<int>((16.0f + 24.0f * hov) * alphaMul)), r);
     }
 
     ImFont* f = primary ? g_fonts.bold : g_fonts.regular;
-    float fSize = f->FontSize * 0.90f;
+    float fSize = f->FontSize * 0.88f;
     ImVec2 tSz = f->CalcTextSizeA(fSize, FLT_MAX, 0.0f, label);
     dl->AddText(f, fSize,
                 ImVec2(p.x + (size.x - tSz.x) * 0.5f, p.y + (size.y - tSz.y) * 0.5f),
-                IM_COL32(250, 249, 255, static_cast<int>(255.0f * alphaMul)), label);
+                IM_COL32(250, 250, 255, static_cast<int>(255.0f * alphaMul)), label);
 
     ImGui::PopID();
     return clicked;
