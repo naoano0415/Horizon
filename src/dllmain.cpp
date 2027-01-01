@@ -438,11 +438,11 @@ EDUMOD_EXPORT int WINAPI EduMod_ResetConfig(wchar_t* outErrorMsg, int outErrorMs
 }
 
 EDUMOD_EXPORT int WINAPI EduMod_GetPresets(wchar_t* outJson, int cap) {
-    const wchar_t* presets = LR"([
+    const wchar_t* presets = LR"JSON([
         {"id": "default", "name": "標準レイアウト"},
         {"id": "pvp", "name": "PvP 向け (FPS/CPS/Keystrokes/Armor)"},
         {"id": "minimal", "name": "ミニマル (FPS + 座標のみ)"}
-    ])";
+    ])JSON";
     edumod::CopyWideBuf(outJson, cap, presets);
     return 1;
 }
