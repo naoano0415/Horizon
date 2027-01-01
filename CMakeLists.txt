@@ -72,7 +72,7 @@ add_library(Horizon SHARED
 
 target_include_directories(Horizon PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
-    ${CMAKE_CURRENT_SOURCE_DIR}/../EducationDLL/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 target_link_libraries(Horizon PRIVATE
@@ -99,12 +99,15 @@ if(MSVC)
     target_compile_options(Horizon PRIVATE /W4 /utf-8 /EHsc)
 endif()
 
-# Automatically close Minecraft Education (so DLL isn't locked) and deploy Horizon.dll into EducationDLL/mods
-set(HORIZON_DEPLOY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../EducationDLL/mods")
-add_custom_command(TARGET Horizon POST_BUILD
-    COMMAND ${CMAKE_COMMAND}
-        -DSRC=$<TARGET_FILE:Horizon>
-        -DDST=${HORIZON_DEPLOY_DIR}/$<TARGET_FILE_NAME:Horizon>
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/deploy_mod.cmake"
-    COMMENT "Stopping Minecraft.Windows.exe and deploying Horizon.dll to ${HORIZON_DEPLOY_DIR}"
-)
+# Optional local deploy into ../EducationDLL/mods (disabled by default for standalone/CI builds)
+option(HORIZON_AUTO_DEPLOY "Automatically deploy Horizon.dll to ../EducationDLL/mods after build" OFF)
+if(HORIZON_AUTO_DEPLOY)
+    set(HORIZON_DEPLOY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../EducationDLL/mods")
+    add_custom_command(TARGET Horizon POST_BUILD
+        COMMAND ${CMAKE_COMMAND}
+            -DSRC=$<TARGET_FILE:Horizon>
+            -DDST=${HORIZON_DEPLOY_DIR}/$<TARGET_FILE_NAME:Horizon>
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/deploy_mod.cmake"
+        COMMENT "Stopping Minecraft.Windows.exe and deploying Horizon.dll to ${HORIZON_DEPLOY_DIR}"
+    )
+endif()

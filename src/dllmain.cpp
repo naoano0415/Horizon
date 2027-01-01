@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace {
@@ -61,7 +63,7 @@ DWORD WINAPI HorizonInitThread(LPVOID) {
 } // namespace
 
 // ============================================================================
-// EducationDLL ModMenu API v2
+// MCEE Util ModMenu API v3
 // ============================================================================
 
 namespace {
@@ -73,6 +75,45 @@ std::wstring Utf8ToWideLocal(const std::string& s) {
     std::wstring out(static_cast<size_t>(len), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
     return out;
+}
+
+std::string WideToUtf8Local(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+std::string JsonEscHorizon(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string FmtFloat(double v, int prec = 2) {
+    char buf[64]{};
+    std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+    return buf;
 }
 
 uint32_t PackRgbFromFloat(const float c[4]) {
@@ -104,17 +145,127 @@ EDUMOD_EXPORT int WINAPI EduMod_GetInfo(EduModInfo* outInfo) {
     outInfo->apiVersion = EDUMOD_API_VERSION;
     edumod::CopyWide(outInfo->id, L"horizon");
     edumod::CopyWide(outInfo->name, L"Horizon");
-    edumod::CopyWide(outInfo->version, L"0.4.0");
+    edumod::CopyWide(outInfo->version, L"1.3.0");
     edumod::CopyWide(outInfo->author, L"naoano0415");
     edumod::CopyWide(outInfo->description,
         L"DirectX 11/12 フック & ImGui HUD クライアント Mod。FPS/CPS/Keystrokes/ArmorHUD/Zoom/Fullbright 等を管理できます。");
     edumod::CopyWide(outInfo->homepage, L"https://github.com/naoano0415/Horizon");
-    outInfo->flags = EDUMOD_FLAG_HAS_CONFIG;
+    edumod::CopyWide(outInfo->iconPath, L"Horizon_icon.png");
+    outInfo->flags = EDUMOD_FLAG_HAS_CONFIG | EDUMOD_FLAG_JSON_SCHEMA | EDUMOD_FLAG_HAS_PRESETS;
+    return 1;
+}
+
+EDUMOD_EXPORT int WINAPI EduMod_GetMenuSchema(wchar_t* outJson, int cap) {
+    if (!outJson || cap <= 0) return 0;
+    EnsureHorizonInitializedForOption();
+
+    const auto& theme = horizon::ModuleManager::GetTheme();
+    std::string cfgPath = WideToUtf8Local(horizon::Config::GetConfigPath());
+
+    std::string json = "{\"tabs\":[";
+
+    // Tab 1: Theme & Appearance
+    json += "{\"id\":\"theme\",\"title\":\"テーマ / 外観\",\"controls\":[";
+    json += "{\"type\":\"infoText\",\"title\":\"Horizon クライアント設定\",\"text\":\"設定ファイル: " +
+            JsonEscHorizon(cfgPath.empty() ? "(未作成)" : cfgPath) +
+            "\\nゲーム内でも ClickGUI からリアルタイムに設定を変更できます。\",\"style\":0},";
+    json += "{\"type\":\"color\",\"key\":\"accent_color\",\"label\":\"アクセントカラー\",\"description\":\"ClickGUI や HUD アクセントバーで使用するテーマカラーです。\",\"value\":" + std::to_string(PackRgbFromFloat(theme.accentColor)) + ",\"includeAlpha\":false},";
+    json += "{\"type\":\"floatSlider\",\"key\":\"ui_scale\",\"label\":\"UI 倍率\",\"description\":\"HUD 全体の拡大率（0.80 〜 1.40）。\",\"value\":" + FmtFloat(theme.uiScale) + ",\"min\":0.8,\"max\":1.4,\"step\":0.05,\"meta\":{\"unit\":\"x\"}},";
+    json += "{\"type\":\"floatSlider\",\"key\":\"rounding\",\"label\":\"角丸の大きさ\",\"description\":\"HUD パネルやボタンの角丸半径（0 〜 20）。\",\"value\":" + FmtFloat(theme.rounding, 1) + ",\"min\":0,\"max\":20,\"step\":0.5,\"meta\":{\"unit\":\"px\"}},";
+    json += "{\"type\":\"segmented\",\"key\":\"hud_font_style\",\"label\":\"HUD フォントスタイル\",\"description\":\"Modern (Segoe) または Minecraft (Mojangles) を選択できます。\",\"value\":" + std::to_string(theme.hudFontStyle) + ",\"options\":[\"Modern (Segoe)\",\"Minecraft (Mojangles)\"]},";
+    json += "{\"type\":\"toggle\",\"key\":\"master_hud\",\"label\":\"HUD 全体を表示 (Master HUD)\",\"description\":\"オフにするとすべての Horizon HUD を一時非表示にします。\",\"value\":" + std::string(theme.masterHudVisible ? "true" : "false") + "},";
+    json += "{\"type\":\"toggle\",\"key\":\"hud_text_shadow\",\"label\":\"HUD テキストのドロップシャドウ\",\"description\":\"文字に視認性向上用の影を付けます。\",\"value\":" + std::string(theme.hudTextShadow ? "true" : "false") + ",\"visibleWhen\":\"master_hud == true\"},";
+    json += "{\"type\":\"toggle\",\"key\":\"hud_accent_bar\",\"label\":\"HUD パネルのアクセントバー\",\"description\":\"各 HUD カードの左端にテーマカラーのラインを表示します。\",\"value\":" + std::string(theme.hudAccentBar ? "true" : "false") + ",\"visibleWhen\":\"master_hud == true\"},";
+    json += "{\"type\":\"button\",\"actionKey\":\"open_config\",\"label\":\"設定ファイルを直接開く\",\"description\":\"LOCALAPPDATA\\\\Horizon\\\\config.ini を既定のエディタで開きます。\",\"buttonText\":\"config.ini を開く\"}";
+    json += "]},";
+
+    // Tab 2: Features & Tuning
+    json += "{\"id\":\"features\",\"title\":\"機能設定\",\"controls\":[";
+    bool firstFeat = true;
+    auto addComma = [&]() {
+        if (!firstFeat) json += ",";
+        firstFeat = false;
+    };
+
+    if (auto* zoom = horizon::ModuleManager::FindByKey("zoom")) {
+        addComma();
+        json += "{\"type\":\"category\",\"title\":\"Zoom / ToggleSprint\"}";
+        addComma();
+        json += "{\"type\":\"keybind\",\"key\":\"zoom_key\",\"label\":\"Zoom キー\",\"description\":\"長押ししている間ズームするキーです（初期値: C）。\",\"value\":" + std::to_string(zoom->zoomKey) + "}";
+        addComma();
+        json += "{\"type\":\"floatSlider\",\"key\":\"zoom_fov\",\"label\":\"Zoom FOV\",\"description\":\"ズーム時の視野角（小さいほど高倍率）。\",\"value\":" + FmtFloat(zoom->zoomFov, 1) + ",\"min\":10,\"max\":60,\"step\":1,\"meta\":{\"unit\":\"°\"}}";
+        addComma();
+        json += "{\"type\":\"toggle\",\"key\":\"smooth_zoom\",\"label\":\"スムーズズーム\",\"description\":\"ズーム時の視野角変化を滑らかに補間します。\",\"value\":" + std::string(zoom->smoothZoom ? "true" : "false") + "}";
+    }
+    if (auto* ts = horizon::ModuleManager::FindByKey("toggle_sprint")) {
+        addComma();
+        json += "{\"type\":\"keybind\",\"key\":\"sprint_toggle_key\",\"label\":\"Sprint 切替キー\",\"description\":\"ToggleSprint を切り替えるキーです（初期値: 左 Ctrl）。\",\"value\":" + std::to_string(ts->sprintToggleKey) + "}";
+        addComma();
+        json += "{\"type\":\"toggle\",\"key\":\"auto_sprint\",\"label\":\"AutoSprint（常時ダッシュ）\",\"description\":\"有効にすると前移動時に常にダッシュします。\",\"value\":" + std::string(ts->autoSprint ? "true" : "false") + "}";
+    }
+    if (auto* fb = horizon::ModuleManager::FindByKey("fullbright")) {
+        addComma();
+        json += "{\"type\":\"category\",\"title\":\"描画・ユーティリティ\"}";
+        addComma();
+        json += "{\"type\":\"floatSlider\",\"key\":\"fullbright_gamma\",\"label\":\"Fullbright 明るさ (Gamma)\",\"description\":\"暗い場所を明るくするガンマ倍率。\",\"value\":" + FmtFloat(fb->fullbrightGamma, 1) + ",\"min\":1,\"max\":100,\"step\":1}";
+    }
+    if (auto* gs = horizon::ModuleManager::FindByKey("gui_scale")) {
+        addComma();
+        json += "{\"type\":\"floatSlider\",\"key\":\"gui_scale_value\",\"label\":\"GUI Scale\",\"description\":\"Minecraft 側の GuiData スケール値。\",\"value\":" + FmtFloat(gs->guiScaleValue, 2) + ",\"min\":0.5,\"max\":4.0,\"step\":0.1,\"meta\":{\"unit\":\"x\"}}";
+    }
+    if (auto* tc = horizon::ModuleManager::FindByKey("time_changer")) {
+        addComma();
+        json += "{\"type\":\"floatSlider\",\"key\":\"time_value\",\"label\":\"Time Changer 時刻\",\"description\":\"0=日の出 / 6000=昼 / 12000=夕方 / 18000=夜。\",\"value\":" + FmtFloat(tc->timeValue, 0) + ",\"min\":0,\"max\":24000,\"step\":500}";
+    }
+    if (auto* bo = horizon::ModuleManager::FindByKey("block_outline")) {
+        addComma();
+        json += "{\"type\":\"color\",\"key\":\"outline_color\",\"label\":\"Block Outline 枠線カラー\",\"description\":\"選択中ブロックのアウトライン色です。\",\"value\":" + std::to_string(PackRgbFromFloat(bo->outlineColor)) + ",\"includeAlpha\":false}";
+        addComma();
+        json += "{\"type\":\"toggle\",\"key\":\"outline_fill\",\"label\":\"Block Outline 塗りつぶし\",\"description\":\"選択ブロックを半透明で塗りつぶします。\",\"value\":" + std::string(bo->outlineFill ? "true" : "false") + "}";
+        addComma();
+        json += "{\"type\":\"toggle\",\"key\":\"outline_rainbow\",\"label\":\"Block Outline レインボー\",\"description\":\"枠線を自動で虹色に変化させます。\",\"value\":" + std::string(bo->outlineRainbow ? "true" : "false") + "}";
+    }
+    if (auto* cps = horizon::ModuleManager::FindByKey("cps_limiter")) {
+        addComma();
+        json += "{\"type\":\"category\",\"title\":\"CPS リミッター\"}";
+        addComma();
+        json += "{\"type\":\"toggle\",\"key\":\"limit_left\",\"label\":\"左クリック CPS 制限\",\"description\":\"最大左クリック速度を制限します。\",\"value\":" + std::string(cps->limitLeftCps ? "true" : "false") + "}";
+        addComma();
+        json += "{\"type\":\"intSlider\",\"key\":\"max_left_cps\",\"label\":\"左クリック上限\",\"description\":\"1 秒あたりの最大左クリック数。\",\"value\":" + std::to_string(cps->maxLeftCps) + ",\"min\":1,\"max\":30,\"step\":1,\"meta\":{\"unit\":\"CPS\"},\"visibleWhen\":\"limit_left == true\"}";
+        addComma();
+        json += "{\"type\":\"toggle\",\"key\":\"limit_right\",\"label\":\"右クリック CPS 制限\",\"description\":\"最大右クリック速度を制限します。\",\"value\":" + std::string(cps->limitRightCps ? "true" : "false") + "}";
+        addComma();
+        json += "{\"type\":\"intSlider\",\"key\":\"max_right_cps\",\"label\":\"右クリック上限\",\"description\":\"1 秒あたりの最大右クリック数。\",\"value\":" + std::to_string(cps->maxRightCps) + ",\"min\":1,\"max\":30,\"step\":1,\"meta\":{\"unit\":\"CPS\"},\"visibleWhen\":\"limit_right == true\"}";
+    }
+    json += "]},";
+
+    // Tab 3: Modules ON / OFF grouped by category
+    json += "{\"id\":\"modules\",\"title\":\"モジュール一覧\",\"controls\":[";
+    bool firstMod = true;
+    auto emitCategory = [&](horizon::ModuleCategory cat, const char* title) {
+        if (!firstMod) json += ",";
+        firstMod = false;
+        json += "{\"type\":\"category\",\"title\":\"" + JsonEscHorizon(title) + "\"}";
+        for (const auto& m : horizon::ModuleManager::GetModules()) {
+            if (m.category != cat) continue;
+            json += ",{\"type\":\"toggle\",\"key\":\"mod_" + JsonEscHorizon(m.key) +
+                    "\",\"label\":\"" + JsonEscHorizon(m.name) +
+                    "\",\"description\":\"" + JsonEscHorizon(m.description) +
+                    "\",\"value\":" + std::string(m.enabled ? "true" : "false") + "}";
+        }
+    };
+    emitCategory(horizon::ModuleCategory::Hud, "HUD モジュール");
+    emitCategory(horizon::ModuleCategory::PvP, "PvP モジュール");
+    emitCategory(horizon::ModuleCategory::Utility, "ユーティリティ");
+    json += "]}";
+
+    json += "]}";
+    edumod::CopyWideBuf(outJson, cap, Utf8ToWideLocal(json).c_str());
     return 1;
 }
 
 EDUMOD_EXPORT int WINAPI EduMod_RegisterConfig(const EduModConfigHost* host, void* hostCtx) {
-    if (!host || !hostCtx) return 0;
+    if (!host || host->apiVersion < 1) return 0;
     EnsureHorizonInitializedForOption();
 
     const auto& theme = horizon::ModuleManager::GetTheme();
@@ -133,14 +284,14 @@ EDUMOD_EXPORT int WINAPI EduMod_RegisterConfig(const EduModConfigHost* host, voi
         L"HUD 全体の拡大率（0.80 〜 1.40）。", theme.uiScale, 0.80, 1.40, 0.05);
     b.FloatSlider(L"rounding", L"角丸の大きさ (rounding)",
         L"HUD パネルやボタンの角丸半径（0 〜 20）。", theme.rounding, 0.0, 20.0, 0.5);
-    b.Choice(L"hud_font_style", L"HUD フォントスタイル",
+    b.Segmented(L"hud_font_style", L"HUD フォントスタイル",
         L"Modern (Segoe) または Minecraft (Mojangles) を選択できます。",
         theme.hudFontStyle, { L"Modern (Segoe)", L"Minecraft (Mojangles)" });
-    b.Bool(L"master_hud", L"HUD 全体を表示 (Master HUD)",
+    b.Toggle(L"master_hud", L"HUD 全体を表示 (Master HUD)",
         L"オフにするとすべての Horizon HUD を一時非表示にします。", theme.masterHudVisible);
-    b.Bool(L"hud_text_shadow", L"HUD テキストのドロップシャドウ",
+    b.Toggle(L"hud_text_shadow", L"HUD テキストのドロップシャドウ",
         L"文字に視認性向上用の影を付けます。", theme.hudTextShadow);
-    b.Bool(L"hud_accent_bar", L"HUD パネルのアクセントバー",
+    b.Toggle(L"hud_accent_bar", L"HUD パネルのアクセントバー",
         L"各 HUD カードの左端にテーマカラーのラインを表示します。", theme.hudAccentBar);
 
     if (auto* zoom = horizon::ModuleManager::FindByKey("zoom")) {
@@ -149,14 +300,14 @@ EDUMOD_EXPORT int WINAPI EduMod_RegisterConfig(const EduModConfigHost* host, voi
             L"長押ししている間ズームするキーです（初期値: C）。", zoom->zoomKey);
         b.FloatSlider(L"zoom_fov", L"Zoom FOV",
             L"ズーム時の視野角（小さいほど高倍率: 10 〜 60）。", zoom->zoomFov, 10.0, 60.0, 1.0);
-        b.Bool(L"smooth_zoom", L"スムーズズーム",
+        b.Toggle(L"smooth_zoom", L"スムーズズーム",
             L"ズーム時の視野角変化を滑らかに補間します。", zoom->smoothZoom);
     }
 
     if (auto* ts = horizon::ModuleManager::FindByKey("toggle_sprint")) {
         b.Keybind(L"sprint_toggle_key", L"Sprint 切替キー",
             L"ToggleSprint を切り替えるキーです（初期値: 左 Ctrl）。", ts->sprintToggleKey);
-        b.Bool(L"auto_sprint", L"AutoSprint（常時ダッシュ）",
+        b.Toggle(L"auto_sprint", L"AutoSprint（常時ダッシュ）",
             L"有効にすると前移動時に常にダッシュします。", ts->autoSprint);
     }
 
@@ -172,11 +323,11 @@ EDUMOD_EXPORT int WINAPI EduMod_RegisterConfig(const EduModConfigHost* host, voi
 
     if (auto* cps = horizon::ModuleManager::FindByKey("cps_limiter")) {
         b.Category(L"CPS リミッター");
-        b.Bool(L"limit_left", L"左クリック CPS 制限を有効にする",
+        b.Toggle(L"limit_left", L"左クリック CPS 制限を有効にする",
             L"最大左クリック速度を制限します。", cps->limitLeftCps);
         b.IntSlider(L"max_left_cps", L"左クリック上限 (CPS)",
             L"1 秒あたりの最大左クリック数（1 〜 30）。", cps->maxLeftCps, 1, 30, 1);
-        b.Bool(L"limit_right", L"右クリック CPS 制限を有効にする",
+        b.Toggle(L"limit_right", L"右クリック CPS 制限を有効にする",
             L"最大右クリック速度を制限します。", cps->limitRightCps);
         b.IntSlider(L"max_right_cps", L"右クリック上限 (CPS)",
             L"1 秒あたりの最大右クリック数（1 〜 30）。", cps->maxRightCps, 1, 30, 1);
@@ -187,7 +338,7 @@ EDUMOD_EXPORT int WINAPI EduMod_RegisterConfig(const EduModConfigHost* host, voi
         std::wstring key = L"mod_" + Utf8ToWideLocal(m.key);
         std::wstring label = Utf8ToWideLocal(m.name);
         std::wstring desc = Utf8ToWideLocal(m.description);
-        b.Bool(key.c_str(), label.c_str(), desc.c_str(), m.enabled);
+        b.Toggle(key.c_str(), label.c_str(), desc.c_str(), m.enabled);
     }
 
     b.Category(L"ツール");
@@ -228,6 +379,14 @@ EDUMOD_EXPORT int WINAPI EduMod_SaveConfig(const EduModConfigValues* values, wch
     if (auto* gs = horizon::ModuleManager::FindByKey("gui_scale")) {
         gs->guiScaleValue = static_cast<float>(r.Float(L"gui_scale_value", gs->guiScaleValue));
     }
+    if (auto* tc = horizon::ModuleManager::FindByKey("time_changer")) {
+        tc->timeValue = static_cast<float>(r.Float(L"time_value", tc->timeValue));
+    }
+    if (auto* bo = horizon::ModuleManager::FindByKey("block_outline")) {
+        UnpackRgbToFloat(r.Color(L"outline_color", PackRgbFromFloat(bo->outlineColor)), bo->outlineColor);
+        bo->outlineFill = r.Bool(L"outline_fill", bo->outlineFill);
+        bo->outlineRainbow = r.Bool(L"outline_rainbow", bo->outlineRainbow);
+    }
     if (auto* cps = horizon::ModuleManager::FindByKey("cps_limiter")) {
         cps->limitLeftCps = r.Bool(L"limit_left", cps->limitLeftCps);
         cps->maxLeftCps = r.Int(L"max_left_cps", cps->maxLeftCps);
@@ -244,6 +403,7 @@ EDUMOD_EXPORT int WINAPI EduMod_SaveConfig(const EduModConfigValues* values, wch
         edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"Horizon の config.ini 保存に失敗しました。");
         return 0;
     }
+    edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"Horizon の設定を保存しました。");
     return 1;
 }
 
@@ -274,6 +434,112 @@ EDUMOD_EXPORT int WINAPI EduMod_ResetConfig(wchar_t* outErrorMsg, int outErrorMs
         edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"Horizon の初期設定保存に失敗しました。");
         return 0;
     }
+    return 1;
+}
+
+EDUMOD_EXPORT int WINAPI EduMod_GetPresets(wchar_t* outJson, int cap) {
+    const wchar_t* presets = LR"([
+        {"id": "default", "name": "標準レイアウト"},
+        {"id": "pvp", "name": "PvP 向け (FPS/CPS/Keystrokes/Armor)"},
+        {"id": "minimal", "name": "ミニマル (FPS + 座標のみ)"}
+    ])";
+    edumod::CopyWideBuf(outJson, cap, presets);
+    return 1;
+}
+
+EDUMOD_EXPORT int WINAPI EduMod_ApplyPreset(const wchar_t* presetId, wchar_t* outErrorMsg, int outErrorMsgCap) {
+    if (!presetId) return 0;
+    EnsureHorizonInitializedForOption();
+    if (wcscmp(presetId, L"default") == 0) {
+        horizon::ModuleManager::ResetDefaults();
+    } else if (wcscmp(presetId, L"pvp") == 0) {
+        auto& theme = horizon::ModuleManager::GetTheme();
+        theme.masterHudVisible = true;
+        theme.hudFontStyle = 1;
+        for (auto& m : horizon::ModuleManager::GetModules()) {
+            m.enabled = (m.key == "fps" || m.key == "cps" || m.key == "keystrokes" ||
+                         m.key == "armor_hud" || m.key == "toggle_sprint" || m.key == "zoom" ||
+                         m.key == "fullbright" || m.key == "block_outline");
+        }
+    } else if (wcscmp(presetId, L"minimal") == 0) {
+        auto& theme = horizon::ModuleManager::GetTheme();
+        theme.masterHudVisible = true;
+        for (auto& m : horizon::ModuleManager::GetModules()) {
+            m.enabled = (m.key == "fps" || m.key == "coordinates" || m.key == "zoom");
+        }
+    } else {
+        edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"不明なプリセットです。");
+        return 0;
+    }
+    if (!horizon::Config::Save()) {
+        edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"プリセットの保存に失敗しました。");
+        return 0;
+    }
+    edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"プリセットを適用しました。");
+    return 1;
+}
+
+EDUMOD_EXPORT int WINAPI EduMod_ExportConfig(wchar_t* outJson, int cap) {
+    EnsureHorizonInitializedForOption();
+    const auto& theme = horizon::ModuleManager::GetTheme();
+    std::string json = "{\n";
+    json += "  \"accent_color\": " + std::to_string(PackRgbFromFloat(theme.accentColor)) + ",\n";
+    json += "  \"ui_scale\": " + FmtFloat(theme.uiScale) + ",\n";
+    json += "  \"rounding\": " + FmtFloat(theme.rounding, 1) + ",\n";
+    json += "  \"hud_font_style\": " + std::to_string(theme.hudFontStyle) + ",\n";
+    json += "  \"master_hud\": " + std::string(theme.masterHudVisible ? "true" : "false") + ",\n";
+    json += "  \"hud_text_shadow\": " + std::string(theme.hudTextShadow ? "true" : "false") + ",\n";
+    json += "  \"hud_accent_bar\": " + std::string(theme.hudAccentBar ? "true" : "false");
+    for (const auto& m : horizon::ModuleManager::GetModules()) {
+        json += ",\n  \"mod_" + JsonEscHorizon(m.key) + "\": " + std::string(m.enabled ? "true" : "false");
+    }
+    json += "\n}\n";
+    edumod::CopyWideBuf(outJson, cap, Utf8ToWideLocal(json).c_str());
+    return 1;
+}
+
+EDUMOD_EXPORT int WINAPI EduMod_ImportConfig(const wchar_t* jsonStr, wchar_t* outErrorMsg, int outErrorMsgCap) {
+    if (!jsonStr) return 0;
+    EnsureHorizonInitializedForOption();
+    std::string raw = WideToUtf8Local(jsonStr);
+
+    auto findBool = [&](const std::string& k, bool def) {
+        size_t p = raw.find("\"" + k + "\"");
+        if (p == std::string::npos) return def;
+        p = raw.find(':', p);
+        if (p == std::string::npos) return def;
+        ++p;
+        while (p < raw.size() && (raw[p] == ' ' || raw[p] == '\t')) ++p;
+        if (raw.compare(p, 4, "true") == 0) return true;
+        if (raw.compare(p, 5, "false") == 0) return false;
+        return def;
+    };
+    auto findNum = [&](const std::string& k, double def) {
+        size_t p = raw.find("\"" + k + "\"");
+        if (p == std::string::npos) return def;
+        p = raw.find(':', p);
+        if (p == std::string::npos) return def;
+        return std::strtod(raw.c_str() + p + 1, nullptr);
+    };
+
+    auto& theme = horizon::ModuleManager::GetTheme();
+    UnpackRgbToFloat(static_cast<uint32_t>(findNum("accent_color", PackRgbFromFloat(theme.accentColor))), theme.accentColor);
+    theme.uiScale = static_cast<float>(findNum("ui_scale", theme.uiScale));
+    theme.rounding = static_cast<float>(findNum("rounding", theme.rounding));
+    theme.hudFontStyle = static_cast<int>(findNum("hud_font_style", theme.hudFontStyle));
+    theme.masterHudVisible = findBool("master_hud", theme.masterHudVisible);
+    theme.hudTextShadow = findBool("hud_text_shadow", theme.hudTextShadow);
+    theme.hudAccentBar = findBool("hud_accent_bar", theme.hudAccentBar);
+
+    for (auto& m : horizon::ModuleManager::GetModules()) {
+        m.enabled = findBool("mod_" + m.key, m.enabled);
+    }
+
+    if (!horizon::Config::Save()) {
+        edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"Horizon の config.ini 保存に失敗しました。");
+        return 0;
+    }
+    edumod::CopyWideBuf(outErrorMsg, outErrorMsgCap, L"設定をインポートしました。");
     return 1;
 }
 
